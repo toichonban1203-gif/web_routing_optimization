@@ -48,8 +48,15 @@ def render_sidebar():
 
         # 1. Trạng thái dữ liệu nền (modules)
         st.markdown("### 📊 1. Dữ liệu đầu vào")
+        use_prod = st.session_state.get("use_product_master", True)
         ready_count = 0
+
         for state_key, label, _ in MASTER_MODULES:
+            if state_key == "prod_final_df" and not use_prod:
+                st.success(f"**{label}**: Bỏ qua (Nhập trực tiếp trên đơn)")
+                ready_count += 1
+                continue
+
             df = st.session_state.get(state_key)
             if df is not None and not df.empty:
                 valid_rows = (df["KIỂM_TRA"] == "✅ Hợp lệ").sum() if "KIỂM_TRA" in df.columns else len(df)
@@ -86,14 +93,14 @@ def render_sidebar():
         st.progress(current_progress)
         st.divider()
 
-        # Nút xuất file Excel tổng hợp Master Data
-        if ready_count > 0:
+        # Nút xuất file Excel tổng hợp Master Data (chỉ xuất các bảng thực sự có dữ liệu)
+        sheets = {
+            sheet_name: st.session_state[state_key]
+            for state_key, _, sheet_name in MASTER_MODULES
+            if st.session_state.get(state_key) is not None and not st.session_state[state_key].empty
+        }
+        if sheets:
             st.markdown("### 📦 Xuất dữ liệu tổng hợp")
-            sheets = {
-                sheet_name: st.session_state[state_key]
-                for state_key, _, sheet_name in MASTER_MODULES
-                if st.session_state.get(state_key) is not None and not st.session_state[state_key].empty
-            }
             st.download_button(
                 label="⬇️ Tải Toàn Bộ Master Data (.xlsx)",
                 data=build_excel_bytes(sheets, drop_cols=("KIỂM_TRA", "TRẠNG_THÁI_GEOCODE")),
@@ -109,7 +116,7 @@ def render_sidebar():
         if rss is not None:
             st.caption(f"🧠 RAM tiến trình hiện tại: **{rss:,.0f} MB**")
         if st.button("🗑️ Xóa toàn bộ phiên & dọn RAM", use_container_width=True):
-            clear_session_and_caches()  # session_state + cache_data (OSRM/OR-Tools/Excel) + cache_resource + gc
+            clear_session_and_caches()
             st.rerun()
 
 # ============================================================================
@@ -153,7 +160,7 @@ def main():
     with tab_routing:
         render_routing_engine_tab()
 
-    free_memory()  # Thu gom object tạm của lần rerun này
+    free_memory()
 
 if __name__ == "__main__":
     main()
