@@ -1,0 +1,8 @@
+streamlit
+pandas
+openpyxl
+rapidfuzz
+geopy
+plotly
+ortools
+requests
