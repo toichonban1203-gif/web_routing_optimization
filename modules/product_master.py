@@ -53,6 +53,27 @@ def _get_validator(is_cube_out: bool):
 def render_product_input_section():
     st.subheader("📦 3. Nhập Dữ Liệu Sản Phẩm (Product Master Data)")
 
+    mode_choice = st.radio(
+        "🏭 Mô hình vận hành có cần quản lý danh mục sản phẩm (SKU) riêng không?",
+        options=[
+            "✅ Có sản phẩm (Công ty sản xuất / Phân phối - Tính thể tích & trọng lượng theo từng mã SKU)",
+            "⏭️ Không cần (Chuyển phát / Vận tải 3PL - Quét trực tiếp tổng thể tích & trọng lượng trên file đơn hàng)"
+        ],
+        index=0 if st.session_state.get("use_product_master", True) else 1,
+        key="prod_enable_radio"
+    )
+    use_prod = mode_choice.startswith("✅")
+    st.session_state["use_product_master"] = use_prod
+
+    if not use_prod:
+        # Dọn dẹp state sản phẩm nếu người dùng chuyển sang chế độ Không dùng sản phẩm
+        if "prod_final_df" in st.session_state:
+            del st.session_state["prod_final_df"]
+            free_memory()
+        st.info("💡 **Đã tắt danh mục sản phẩm:** Hệ thống sẽ bỏ qua bước này. Ở **Bước 4 (Đơn hàng)** bên dưới, cậu có thể tải file đơn hàng chứa sẵn cột Thể tích (`m³`) và Trọng lượng (`kg`) để quét trực tiếp.")
+        return
+
+    st.divider()
     cargo_mode = st.selectbox(
         "⚖️ Chọn đặc tính nhóm hàng hóa (Tối ưu xếp dỡ):",
         ["📦 Cube Out (Hàng cồng kềnh - Quét kỹ Dài × Rộng × Cao)", "🏋️ Weight Out (Hàng nặng - Chỉ cần Thể tích nén & Khối lượng)"],
@@ -101,7 +122,7 @@ def render_product_input_section():
             processed_df = pd.DataFrame([_process_record(r, is_cube) for r in records])
             st.session_state["prod_final_df"] = validate_id_and_rules(processed_df, "ID_PRODUCT", _get_validator(is_cube))
             st.session_state["prod_is_cube"] = is_cube
-            del records, processed_df  # Giải phóng bản ghi trung gian
+            del records, processed_df
             free_memory()
 
     if "prod_final_df" in st.session_state:
