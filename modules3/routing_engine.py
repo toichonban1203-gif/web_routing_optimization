@@ -11,7 +11,7 @@ from ortools.constraint_solver import routing_enums_pb2, pywrapcp
 from modules.utils_master import parse_num, free_memory, to_float_series
 from modules3.routing_timeline import render_dispatch_timeline, render_routing_map
 
-OSRM_TABLE_URL = "[http://router.project-osrm.org/table/v1/driving](http://router.project-osrm.org/table/v1/driving)"
+OSRM_TABLE_URL = "https://router.project-osrm.org/table/v1/driving"
 MAX_NODES_LIMIT = 150
 
 # ============================================================================
@@ -56,12 +56,10 @@ def _get_batch_ready_depart_minutes(batch_id: str, batch_window: str = "", shift
     shift_start_m = _get_shift_default_start_min(shift_name)
     buffer_m = int(st.session_state.get("batch_buffer_mins", 15))
 
-    # 1. Lấy từ bảng batch_ready_mins_map đã tính chuẩn xác tại Tab 2
     ready_map = st.session_state.get("batch_ready_mins_map", {})
     if batch_id in ready_map:
         return max(shift_start_m, int(ready_map[batch_id]))
 
-    # 2. Fallback từ bảng lịch nhập kho (END_TIME + buffer_m)
     sched_df = st.session_state.get("solving_batch_schedule_df")
     if sched_df is not None and not sched_df.empty and "BATCH_ID" in sched_df.columns:
         matched = sched_df[sched_df["BATCH_ID"] == batch_id]
@@ -70,7 +68,6 @@ def _get_batch_ready_depart_minutes(batch_id: str, batch_window: str = "", shift
             if isinstance(t, dt.time):
                 return max(shift_start_m, t.hour * 60 + t.minute + buffer_m)
 
-    # 3. Fallback từ chuỗi khung giờ "HH:MM -> HH:MM" (lấy vế sau + buffer_m)
     if batch_window and "➔" in str(batch_window):
         try:
             hh, mm = str(batch_window).split("➔")[1].strip().split(":")[:2]
@@ -219,7 +216,6 @@ def _solve_vrp(
     window_lbl = context_meta.get("BATCH_WINDOW", "")
     cluster_lbl = context_meta.get("CLUSTER", "")
     fc_mode = context_meta.get("FC_MODE", "Ngày")
-    # batch_depart_min đã cộng sẵn 15 phút đệm sau đơn cuối nhập kho
     batch_depart_min = float(context_meta.get("DEPART_MIN", 375.0))
     avg_speed_kmh = max(10.0, float(context_meta.get("SPEED_KMH", 35.0)))
     service_mins = max(2.0, float(context_meta.get("SERVICE_MINS", 15.0)))
@@ -291,7 +287,6 @@ def _solve_vrp(
         wh = wh_records[starts[v_idx]]
         route_nodes, tot_raw, tot_adj, tot_w, tot_v, tot_rev, tot_cod, step = [], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0
 
-        # Xe chỉ được phép xuất bến tại max(Đơn cuối nhập kho + 15p, Giờ xe rảnh sau chuyến trước)
         cur_time_min = max(batch_depart_min, float(veh_free_min_map.get(veh_id, batch_depart_min)))
         depart_str = _fmt_minutes(cur_time_min)
 
@@ -447,8 +442,8 @@ def render_routing_engine_tab():
         return
 
     shift_windows = st.session_state.get("shift_windows", {})
-    m_lbl = next((k for k in shift_windows if "sáng" in k.lower()), "Ca Sáng (06:00 - 11:00)")
-    a_lbl = next((k for k in shift_windows if "chiều" in k.lower()), "Ca Chiều (13:00 - 18:00)")
+    m_lbl = next((k for k in shift_windows if "sáng" in k.lower()), "Ca Vận Chuyển Sáng (06:00 - 11:00)")
+    a_lbl = next((k for k in shift_windows if "chiều" in k.lower()), "Ca Vận Chuyển Chiều (13:00 - 18:00)")
     buffer_m = int(st.session_state.get("batch_buffer_mins", 15))
 
     df_ord["SHIFT"] = df_ord["SHIFT"].fillna(m_lbl).astype(str).apply(
@@ -552,7 +547,6 @@ def render_routing_engine_tab():
                 batch_meta_list = []
                 for b_id, grp in df_shift.groupby("BATCH"):
                     b_win = grp["BATCH_WINDOW"].iloc[0] if "BATCH_WINDOW" in grp.columns else ""
-                    # Mốc xuất bến = max(Bắt đầu ca giao, Đơn cuối cùng của mẻ nhập kho + 15 phút xử lý)
                     depart_mins = _get_batch_ready_depart_minutes(b_id, b_win, shift_name)
                     batch_meta_list.append((depart_mins, b_id, b_win))
                 batch_meta_list.sort(key=lambda x: (x[0], str(x[1])))
