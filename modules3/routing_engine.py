@@ -13,6 +13,7 @@ from modules3.routing_timeline import render_dispatch_timeline, render_routing_m
 
 OSRM_TABLE_URL = "http://router.project-osrm.org/table/v1/driving"
 MAX_NODES_LIMIT = 150
+OVERSIZED_WEIGHT_LIMIT_KG = 50.0
 
 # ============================================================================
 # 🛡️ 1. VALIDATION & LÀM SẠCH ĐẦU VÀO
@@ -56,12 +57,10 @@ def _get_batch_ready_depart_minutes(batch_id: str, batch_window: str = "", shift
     shift_start_m = _get_shift_default_start_min(shift_name)
     buffer_m = int(st.session_state.get("batch_buffer_mins", 15))
 
-    # 1. Lấy từ bảng batch_ready_mins_map đã tính chuẩn xác tại Tab 2
     ready_map = st.session_state.get("batch_ready_mins_map", {})
     if batch_id in ready_map:
         return max(shift_start_m, int(ready_map[batch_id]))
 
-    # 2. Fallback từ bảng lịch nhập kho (END_TIME + buffer_m)
     sched_df = st.session_state.get("solving_batch_schedule_df")
     if sched_df is not None and not sched_df.empty and "BATCH_ID" in sched_df.columns:
         matched = sched_df[sched_df["BATCH_ID"] == batch_id]
@@ -70,7 +69,6 @@ def _get_batch_ready_depart_minutes(batch_id: str, batch_window: str = "", shift
             if isinstance(t, dt.time):
                 return max(shift_start_m, t.hour * 60 + t.minute + buffer_m)
 
-    # 3. Fallback từ chuỗi khung giờ "HH:MM -> HH:MM" (lấy vế sau + buffer_m)
     if batch_window and "➔" in str(batch_window):
         try:
             hh, mm = str(batch_window).split("➔")[1].strip().split(":")[:2]
@@ -97,7 +95,7 @@ def _get_fc_charge_key(veh_id: str, shift_lbl: str, batch_lbl: str, cluster_lbl:
         return f"{veh_id}__DAY"
     if "Ca" in fc_mode:
         return f"{veh_id}__{shift_lbl}"
-    return ""  # tính theo chuyến: chuyến nào cũng tính, không ghi nhớ
+    return ""
 
 # ============================================================================
 # 🧭 2. THUẬT TOÁN PHÂN CỤM K-MEANS & K-MEDOIDS
@@ -108,7 +106,6 @@ def _k_optimal(df_pool, df_veh, ready_map, wh_lat, wh_lng, speed_kmh, service_mi
         df_pool["TOTAL_WEIGHT_KG"].sum() / df_veh["MAX_WEIGHT_KG"].mean(),
         df_pool["TOTAL_VOLUME_M3"].sum() / df_veh["MAX_VOLUME_M3"].mean(),
     )
-    # K_time: mỗi đơn hỏa tốc chiếm 1 xe từ lúc hàng sẵn sàng đến khi xe đi và về
     events = []
     for _, o in df_pool[df_pool["HOA_TOC"]].iterrows():
         start = ready_map[o["BATCH"]]
@@ -257,7 +254,6 @@ def _solve_vrp(
     window_lbl = context_meta.get("BATCH_WINDOW", "")
     cluster_lbl = context_meta.get("CLUSTER", "")
     fc_mode = context_meta.get("FC_MODE", "Ngày")
-    # batch_depart_min đã cộng sẵn 15 phút đệm sau đơn cuối nhập kho
     batch_depart_min = float(context_meta.get("DEPART_MIN", 375.0))
     avg_speed_kmh = max(10.0, float(context_meta.get("SPEED_KMH", 35.0)))
     service_mins = max(2.0, float(context_meta.get("SERVICE_MINS", 15.0)))
@@ -322,21 +318,14 @@ def _solve_vrp(
     for node_idx in range(num_wh, total_nodes):
         o = ord_records[node_idx - num_wh]
         urgent = bool(o.get("HOA_TOC", False))
-        # Bỏ đơn hỏa tốc bị phạt nặng gấp 10 lần đơn thường
         routing.AddDisjunction([manager.NodeToIndex(node_idx)], 100_000_000_000 if urgent else 10_000_000_000)
 
     time_dim = routing.GetDimensionOrDie("ShiftTime")
     late_cost_per_sec = max(1, int(round(float(context_meta.get("URGENT_COST_MIN", 1000)) / 60.0)))
-    heavy_limit = float(context_meta.get("HEAVY_KG", 50.0))
-    big_min = float(context_meta.get("BIG_TRUCK_KG", 1000.0))
-    big_ids = [i for i, v in enumerate(veh_records) if float(v["MAX_WEIGHT_KG"]) >= big_min]
     for i, o in enumerate(ord_records):
-        index = manager.NodeToIndex(num_wh + i)
         if o.get("HOA_TOC", False):
-            # Đến càng muộn phạt càng nhiều -> hỏa tốc được đẩy lên đầu tuyến
+            index = manager.NodeToIndex(num_wh + i)
             time_dim.SetCumulVarSoftUpperBound(index, 0, late_cost_per_sec)
-        if float(o["TOTAL_WEIGHT_KG"]) > heavy_limit:
-            routing.VehicleVar(index).SetValues([-1] + big_ids)
 
     params = pywrapcp.DefaultRoutingSearchParameters()
     params.first_solution_strategy = routing_enums_pb2.FirstSolutionStrategy.PATH_CHEAPEST_ARC
@@ -360,7 +349,6 @@ def _solve_vrp(
         wh = wh_records[starts[v_idx]]
         route_nodes, tot_raw, tot_adj, tot_w, tot_v, tot_rev, tot_cod, step = [], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0
 
-        # Xe chỉ được phép xuất bến tại max(Đơn cuối nhập kho + 15p, Giờ xe rảnh sau chuyến trước)
         cur_time_min = max(batch_depart_min, float(veh_free_min_map.get(veh_id, batch_depart_min)))
         depart_str = _fmt_minutes(cur_time_min)
 
@@ -473,7 +461,8 @@ def _build_hierarchical_excel(
     batch_summary: list,
     cluster_summary: list,
     routes: list,
-    stops: list
+    stops: list,
+    oversized_orders: list = None
 ) -> bytes:
     drop_geo_cols = ["Kho LAT", "Kho LNG", "LAT", "LNG", "Kho Tên"]
     with io.BytesIO() as buf:
@@ -483,6 +472,10 @@ def _build_hierarchical_excel(
             pd.DataFrame(cluster_summary).to_excel(writer, sheet_name="3_TONG_HOP_THEO_CUM", index=False)
             pd.DataFrame(routes).drop(columns=drop_geo_cols, errors="ignore").to_excel(writer, sheet_name="4_CHI_TIET_TUYEN_XE", index=False)
             pd.DataFrame(stops).drop(columns=drop_geo_cols, errors="ignore").to_excel(writer, sheet_name="5_CHI_TIET_DIEM_GIAO", index=False)
+            if oversized_orders:
+                pd.DataFrame(oversized_orders).drop(columns=drop_geo_cols, errors="ignore").to_excel(
+                    writer, sheet_name="6_POOL_DON_SIEU_TRUONG", index=False
+                )
         return buf.getvalue()
 
 # ============================================================================
@@ -490,7 +483,7 @@ def _build_hierarchical_excel(
 # ============================================================================
 def render_routing_engine_tab():
     st.header("🚛 Module 3: Tối Ưu Định Tuyến Phân Cấp (Ca Sáng/Chiều ➔ Mẻ Nhập Kho ➔ Cụm ➔ OR-Tools)")
-    st.caption("⚡ *Xe chỉ xuất bến sau khi đơn cuối cùng của mẻ nhập kho + thời gian đệm xử lý (15p), và phải về kho trước giờ hết ca. Mẻ nhập kho và ca giao độc lập với nhau.*")
+    st.caption("⚡ *Các đơn siêu trường (> 50 kg) được tách sang Pool riêng không đưa vào phân tuyến; xe chỉ xuất bến sau khi đơn cuối của mẻ + đệm xử lý (15p) và về kho trước giờ hết ca.*")
 
     missing = [
         lbl for key, lbl in [("fleet_final_df", "Hạm đội xe"), ("wh_final_df", "Danh sách kho"), ("ord_final_df", "Danh sách đơn hàng")]
@@ -501,14 +494,24 @@ def render_routing_engine_tab():
         return
 
     df_wh = _sanitize_geo_df(st.session_state["wh_final_df"], "ID_WAREHOUSE", ["ID_WAREHOUSE", "NAME", "LOCATION", "LAT", "LNG"])
-    df_ord = _sanitize_geo_df(
+    df_ord_all = _sanitize_geo_df(
         st.session_state["ord_final_df"], "ORDER_ID",
         ["ORDER_ID", "CUSTOMER_NAME", "LOCATION", "SHIFT", "BATCH", "BATCH_WINDOW",
          "TOTAL_WEIGHT_KG", "TOTAL_VOLUME_M3", "SHIPPING_FEE", "COD_AMOUNT", "LAT", "LNG", "HOA_TOC"]
     )
-    df_ord["HOA_TOC"] = df_ord["HOA_TOC"].fillna(False).astype(bool)
-    df_ord["TOTAL_WEIGHT_KG"] = to_float_series(df_ord["TOTAL_WEIGHT_KG"])
-    df_ord["TOTAL_VOLUME_M3"] = to_float_series(df_ord["TOTAL_VOLUME_M3"])
+    df_ord_all["HOA_TOC"] = df_ord_all["HOA_TOC"].fillna(False).astype(bool)
+    df_ord_all["TOTAL_WEIGHT_KG"] = to_float_series(df_ord_all["TOTAL_WEIGHT_KG"])
+    df_ord_all["TOTAL_VOLUME_M3"] = to_float_series(df_ord_all["TOTAL_VOLUME_M3"])
+    df_ord_all["SHIPPING_FEE"] = to_float_series(df_ord_all["SHIPPING_FEE"])
+    df_ord_all["COD_AMOUNT"] = to_float_series(df_ord_all["COD_AMOUNT"])
+
+    # Tách dứt khoát các đơn siêu trường (> 50 kg) sang Pool riêng, không cho vào phân tuyến
+    oversized_limit_kg = float(st.session_state.get("oversized_limit_kg", OVERSIZED_WEIGHT_LIMIT_KG))
+    oversized_mask = df_ord_all["TOTAL_WEIGHT_KG"] > oversized_limit_kg
+    df_oversized = df_ord_all[oversized_mask].copy().reset_index(drop=True)
+    df_ord = df_ord_all[~oversized_mask].copy().reset_index(drop=True)
+    st.session_state["oversized_orders_df"] = df_oversized
+
     veh_cols = ["ID_VEHICLE", "TRUCK", "MAX_WEIGHT_KG", "MAX_VOLUME_M3", "FIXED_COST", "VARIABLE_COST", "MAX_DISTANCE"]
     df_veh = st.session_state["fleet_final_df"].reindex(columns=veh_cols)
 
@@ -517,8 +520,24 @@ def render_routing_engine_tab():
     df_veh["MAX_DISTANCE"] = df_veh["MAX_DISTANCE"].apply(lambda x: parse_num(x) or 150.0)
     df_veh = df_veh[(df_veh["MAX_WEIGHT_KG"] > 0) & (df_veh["MAX_VOLUME_M3"] > 0)].reset_index(drop=True)
 
-    if df_wh.empty or df_ord.empty or df_veh.empty:
-        st.error("⛔ Dữ liệu Kho, Đơn hàng (có tọa độ VN) hoặc Xe hợp lệ đang trống. Vui lòng kiểm tra lại Tab 1!")
+    if df_wh.empty or df_veh.empty:
+        st.error("⛔ Dữ liệu Kho hoặc Xe hợp lệ đang trống. Vui lòng kiểm tra lại Tab 1!")
+        return
+
+    if not df_oversized.empty:
+        st.warning(
+            f"📦 **Đã tách {len(df_oversized)} đơn siêu trường (> {oversized_limit_kg:g} kg)** sang **Pool riêng** "
+            f"(Tổng tải: `{df_oversized['TOTAL_WEIGHT_KG'].sum():,.1f} kg`) — **không đưa vào phân tuyến** để tránh làm rớt các đơn nhỏ."
+        )
+        with st.expander(f"📋 Xem danh sách {len(df_oversized)} đơn siêu trường (> {oversized_limit_kg:g} kg) trong Pool riêng", expanded=False):
+            st.dataframe(
+                df_oversized[["ORDER_ID", "CUSTOMER_NAME", "LOCATION", "SHIFT", "BATCH", "TOTAL_WEIGHT_KG", "TOTAL_VOLUME_M3", "SHIPPING_FEE", "COD_AMOUNT"]],
+                use_container_width=True,
+                hide_index=True
+            )
+
+    if df_ord.empty:
+        st.info("ℹ️ Toàn bộ đơn hàng hiện tại đều thuộc Pool siêu trường (> 50 kg), không còn đơn chuẩn để phân tuyến.")
         return
 
     shift_windows = st.session_state.get("shift_windows", {})
@@ -532,12 +551,10 @@ def render_routing_engine_tab():
     df_ord["BATCH"] = df_ord["BATCH"].fillna("Mẻ 1").astype(str).str.strip()
     df_ord.loc[df_ord["BATCH"] == "", "BATCH"] = "Mẻ 1"
     df_ord["BATCH_WINDOW"] = df_ord["BATCH_WINDOW"].fillna("06:00 ➔ 07:30").astype(str).str.strip()
-    df_ord["SHIPPING_FEE"] = to_float_series(df_ord["SHIPPING_FEE"])
-    df_ord["COD_AMOUNT"] = to_float_series(df_ord["COD_AMOUNT"])
 
     unique_shifts = sorted(df_ord["SHIFT"].unique(), key=_get_shift_order)
     st.info(
-        f"📊 **Quy mô hàng đợi hiện tại:** `{len(df_ord)} đơn hàng` | `{len(df_wh)} kho` | `{len(df_veh)} xe` — "
+        f"📊 **Quy mô hàng đợi phân tuyến:** `{len(df_ord)} đơn chuẩn` (đã loại `{len(df_oversized)}` đơn > {oversized_limit_kg:g} kg) | `{len(df_wh)} kho` | `{len(df_veh)} xe` — "
         f"Phân bổ giao trên **{len(unique_shifts)} ca**: `{' ➔ '.join(unique_shifts)}` (Đệm xử lý sau nhập kho: **+{buffer_m} phút**)"
     )
 
@@ -579,10 +596,9 @@ def render_routing_engine_tab():
     avg_speed = d3.number_input("🚀 Vận tốc TB (km/h):", min_value=10.0, max_value=80.0, value=default_speed, step=5.0, key="m3_speed")
     service_mins = d4.number_input("⏱️ Bốc/dỡ mỗi điểm (phút):", min_value=2.0, max_value=60.0, value=default_service, step=1.0, key="m3_srv")
 
-    e1, e2, e3 = st.columns(3)
+    e1, e2 = st.columns(2)
     angle_weight = e1.slider("🥧 Trọng số góc phương vị:", 0.0, 1.0, 0.6, 0.1, key="m3_angle_w")
     urgent_cost = e2.number_input("⚡ Phạt hỏa tốc (đ/phút chờ):", min_value=60, value=1000, step=100, key="m3_urgent_cost")
-    big_truck_kg = e3.number_input("🚛 Xe lớn từ (kg):", min_value=50.0, value=1000.0, step=100.0, key="m3_big_kg")
 
     fixed_cost_mode = st.radio(
         "💰 Đơn vị tính Chi phí cố định (Fixed Cost) của mỗi xe:",
@@ -634,7 +650,6 @@ def render_routing_engine_tab():
                 batch_meta_list = []
                 for b_id, grp in df_shift.groupby("BATCH"):
                     b_win = grp["BATCH_WINDOW"].iloc[0] if "BATCH_WINDOW" in grp.columns else ""
-                    # Mốc xuất bến = max(Bắt đầu ca giao, Đơn cuối cùng của mẻ nhập kho + 15 phút xử lý)
                     depart_mins = _get_batch_ready_depart_minutes(b_id, b_win, shift_name)
                     batch_meta_list.append((depart_mins, b_id, b_win))
                 batch_meta_list.sort(key=lambda x: (x[0], str(x[1])))
@@ -673,7 +688,6 @@ def render_routing_engine_tab():
                         k_clusters = min(int(fixed_k), n_batch_ord)
                     else:
                         min_k_safe = math.ceil(n_batch_ord / max(1, MAX_NODES_LIMIT - num_wh))
-                        # Chia K của ca cho từng mẻ theo tỷ lệ số đơn
                         k_batch = max(1, round(k_shift * n_batch_ord / len(df_shift)))
                         k_clusters = max(min_k_safe, min(n_batch_ord, k_batch))
 
@@ -748,8 +762,6 @@ def render_routing_engine_tab():
                                 "SERVICE_MINS": service_mins,
                                 "PASS": pass_no,
                                 "URGENT_COST_MIN": urgent_cost,
-                                "HEAVY_KG": st.session_state.get("heavy_limit_kg", 50.0),
-                                "BIG_TRUCK_KG": big_truck_kg
                             }
                             res_c = _solve_vrp(
                                 wh_tup, tuple(c_ord_tup[i] for i in pending), sorted_veh_tup,
@@ -855,6 +867,7 @@ def render_routing_engine_tab():
                 "shift_summary": shift_records,
                 "batch_summary": batch_records,
                 "cluster_summary": cluster_records,
+                "oversized_orders": df_oversized.to_dict("records"),
                 "total_veh": len(df_veh)
             }
             free_memory()
@@ -959,7 +972,8 @@ def render_routing_engine_tab():
                 view["batch_summary"],
                 view["cluster_summary"],
                 res["routes"],
-                res["stops"]
+                res["stops"],
+                view.get("oversized_orders", [])
             ),
             file_name="ROUTING_PLAN_HIERARCHICAL.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
