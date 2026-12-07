@@ -14,7 +14,6 @@ except Exception:
     clean_address = lambda addr: str(addr or "").strip()
     geocode_address = lambda addr: {"ok": False, "lat": None, "lng": None, "status": "— Chưa quét"}
 
-# Bộ trường khi CÓ liên kết Product Master (Công ty sản xuất / SKU)
 ORDER_FIELDS_WITH_PROD = {
     "ORDER_ID":      ["mã vận đơn", "mã đơn", "order id", "order code", "mã đơn hàng", "id_order", "order_id"],
     "ORDER_DATE":    ["thời gian tạo đơn", "ngày tạo đơn", "ngày đặt", "order date", "order_date"],
@@ -30,7 +29,6 @@ ORDER_FIELDS_WITH_PROD = {
     "COD_AMOUNT":    ["tiền thu hộ", "cod", "tiền thu hộ cod", "cod amount", "thu hộ"]
 }
 
-# Bộ trường tinh gọn khi KHÔNG dùng Product Master (Chuẩn Bưu cục / 3PL)
 ORDER_FIELDS_DIRECT = {
     "ORDER_ID":        ["mã vận đơn", "mã đơn", "order id", "order code", "mã đơn hàng", "id_order", "order_id"],
     "INBOUND_TIME":    ["thời gian nhập kho", "giờ nhập kho", "nhập kho", "inbound time"],
@@ -47,7 +45,8 @@ ORDER_FIELDS_DIRECT = {
     "COD_AMOUNT":      ["tiền thu hộ", "cod", "tiền thu hộ cod", "cod amount", "thu hộ"]
 }
 
-SHIFT_OPTIONS = ["Ca Sáng", "Ca Chiều", "Ca Đêm"]
+# Chỉ còn 2 ca: Ca Sáng & Ca Chiều
+SHIFT_OPTIONS = ["Ca Sáng", "Ca Chiều"]
 
 CATEGORY_DEFAULT_KG = {
     "mỹ phẩm": 0.3,
@@ -81,19 +80,16 @@ def _parse_inbound_hhmm(val) -> str:
     return ""
 
 def _infer_shift(shift_raw: str, note_raw: str, inbound_hhmm: str) -> str:
+    """Chỉ phân loại về 2 ca: Ca Sáng (06:00 - 11:00) và Ca Chiều (13:00 - 18:00)."""
     s = str(shift_raw or "").lower()
     note = str(note_raw or "").lower()
 
-    if "chiều" in s or "pm" in s:
+    if any(k in s for k in ["chiều", "pm", "tối", "đêm"]):
         return "Ca Chiều"
-    if "đêm" in s or "tối" in s:
-        return "Ca Đêm"
-    if "sáng" in s or "am" in s:
+    if any(k in s for k in ["sáng", "am"]):
         return "Ca Sáng"
 
-    if any(k in note for k in ["sau 18h", "sau 17h", "buổi tối", "tối", "đêm"]):
-        return "Ca Đêm"
-    if any(k in note for k in ["buổi chiều", "chiều"]):
+    if any(k in note for k in ["buổi chiều", "chiều", "sau 18h", "sau 17h", "tối"]):
         return "Ca Chiều"
     if any(k in note for k in ["buổi sáng", "sáng", "hành chính"]):
         return "Ca Sáng"
@@ -101,16 +97,13 @@ def _infer_shift(shift_raw: str, note_raw: str, inbound_hhmm: str) -> str:
     if inbound_hhmm and ":" in inbound_hhmm:
         try:
             hh = int(inbound_hhmm.split(":")[0])
-            if hh >= 17:
-                return "Ca Đêm"
-            if hh >= 12:
+            if hh >= 11:
                 return "Ca Chiều"
         except Exception:
             pass
     return "Ca Sáng"
 
 def _deep_clean_address(addr: str) -> str:
-    """Làm sạch sâu lần 2 cho địa chỉ khó geocode."""
     s = str(addr or "").strip()
     if not s:
         return ""
@@ -239,7 +232,7 @@ def render_orders_input_section():
     else:
         c_info, c_dens = st.columns([2.2, 1])
         c_info.info(
-            "📦 **Chế độ Bưu cục / 3PL (Quét trực tiếp file đơn hàng):** Tự nhận diện `Mã vận đơn`, `Thời gian nhập kho`, `Ghi chú`, `Khối lượng (kg)`, `Phí vận chuyển` & `Tiền thu hộ COD`."
+            "📦 **Chế độ Bưu cục / 3PL (Quét trực tiếp file đơn hàng):** Tự nhận diện `Mã vận đơn`, `Thời gian nhập kho`, `Ghi chú`, `Khối lượng (kg)`, `Phí vận chuyển` & `Tiền thu hộ COD` (Tự chia **Ca Sáng** / **Ca Chiều**)."
         )
         density_kg_per_m3 = c_dens.number_input(
             "⚖️ Tỷ trọng quy đổi nếu thiếu cột Thể tích (kg/m³):",
@@ -253,8 +246,8 @@ def render_orders_input_section():
         seed_df = pd.DataFrame({
             "ORDER_ID":      ["ORD_001", "ORD_002", "ORD_003"],
             "ORDER_DATE":    [today] * 3,
-            "INBOUND_TIME":  ["07:15", "07:20", "08:05"],
-            "SHIFT":         ["Ca Sáng", "Ca Chiều", "Ca Sáng"],
+            "INBOUND_TIME":  ["07:15", "07:20", "13:05"],
+            "SHIFT":         ["Ca Sáng", "Ca Sáng", "Ca Chiều"],
             "CUSTOMER_ID":   ["0912345678", "0987654321", "0901122334"],
             "CUSTOMER_NAME": ["Công ty A", "Nguyễn Văn B", "Trần Văn C"],
             "LOCATION":      ["Số 1 Tràng Tiền, Hà Nội", "123 Cầu Giấy, Hà Nội", "Thành phố Bắc Ninh, Bắc Ninh"],
@@ -274,9 +267,9 @@ def render_orders_input_section():
     else:
         seed_df = pd.DataFrame({
             "ORDER_ID":        ["SN7901496591", "SN3831853966", "SN9749850215"],
-            "INBOUND_TIME":    ["07:23", "07:23", "07:23"],
-            "SHIFT":           ["Ca Sáng", "Ca Sáng", "Ca Sáng"],
-            "DELIVERY_NOTE":   ["Giao giờ hành chính", "", "Giao buổi sáng"],
+            "INBOUND_TIME":    ["07:23", "07:23", "13:15"],
+            "SHIFT":           ["Ca Sáng", "Ca Sáng", "Ca Chiều"],
+            "DELIVERY_NOTE":   ["Giao giờ hành chính", "", "Giao buổi chiều"],
             "CUSTOMER_ID":     ["0597230924", "0937648459", "084337299132"],
             "CUSTOMER_NAME":   ["Phạm Bích Nhung", "Mai Diệu Nga", "Vũ Văn Đức"],
             "LOCATION":        [
@@ -305,9 +298,6 @@ def render_orders_input_section():
     do_geocode = st.checkbox("🌍 Tự động quét ArcGIS Geocoding cho địa chỉ điểm giao", value=True, key="ord_do_geo")
     raw_df = render_data_source_ui("Đơn hàng", seed_df, widget_suffix, col_cfg)
 
-    # ========================================================================
-    # BƯỚC A: CHUẨN HÓA LẦN 1 & TỰ ĐỘNG LỌC GOM POOL ĐƠN LỖI
-    # ========================================================================
     if raw_df is not None and not raw_df.empty:
         st.divider()
         st.markdown("### 🔍 Quét & Ánh Xạ Cột Đơn Hàng Chuẩn Hóa")
@@ -364,9 +354,6 @@ def render_orders_input_section():
             del records, processed_rows, validated_df
             free_memory()
 
-    # ========================================================================
-    # BƯỚC B: POOL ĐƠN LỖI, LÀM SẠCH LẦN 2 & DANH SÁCH SĐT GỌI XÁC NHẬN
-    # ========================================================================
     error_pool_df = st.session_state.get("ord_error_pool_df")
     total_uploaded = st.session_state.get("ord_total_uploaded", 0)
 
@@ -497,9 +484,6 @@ def render_orders_input_section():
     elif st.session_state.get("ord_second_pass_done"):
         st.success("🎉 **Tuyệt vời! 100% đơn hàng trong Pool lỗi đã được làm sạch thành công ở lần 2 (0.00% lỗi tồn đọng) và đã gộp vào danh sách chuẩn!**")
 
-    # ========================================================================
-    # BƯỚC C: DANH SÁCH ĐƠN HÀNG SẠCH SẴN SÀNG PHÂN TUYẾN
-    # ========================================================================
     if "ord_final_df" in st.session_state and not st.session_state["ord_final_df"].empty:
         st.divider()
         st.markdown(f"### 📋 Danh Sách Đơn Hàng Sạch Sẵn Sàng Phân Tuyến ({len(st.session_state['ord_final_df']):,} đơn)")
