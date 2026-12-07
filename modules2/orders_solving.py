@@ -156,6 +156,14 @@ def _assign_transport_shifts(
 
     return assigned
 
+URGENT_KEYWORDS = ["hỏa tốc", "hoả tốc", "hoa toc", "giao gấp", "khẩn", "express", "urgent"]
+
+def detect_urgent(text) -> bool:
+    s = str(text or "").lower()
+    if any("không " + k in s for k in URGENT_KEYWORDS):
+        return False
+    return any(k in s for k in URGENT_KEYWORDS)
+
 def _render_pie(df: pd.DataFrame, group_col: str, title: str, values_col: str = None, palette=None):
     if values_col:
         agg = df.groupby(group_col, as_index=False)[values_col].sum()
@@ -181,6 +189,13 @@ def render_orders_solving_tab():
     if "ord_final_df" not in st.session_state or st.session_state["ord_final_df"].empty:
         st.warning("⚠️ Chưa tìm thấy dữ liệu Đơn hàng sạch trong Pool. Vui lòng hoàn tất **Bước 4: Khai báo Đơn hàng** trước!")
         return
+
+    raw = st.session_state["ord_final_df"]
+    text = pd.Series("", index=raw.index)
+    for col in ("STATUS", "TINH_TRANG", "TÌNH_TRẠNG", "DELIVERY_NOTE"):
+        if col in raw.columns:
+            text = text + " | " + raw[col].fillna("").astype(str)
+    raw["HOA_TOC"] = text.apply(detect_urgent)
 
     needed_cols = [
         "ORDER_ID", "CUSTOMER_NAME", "LOCATION", "INBOUND_TIME", "SHIFT", "DELIVERY_NOTE",
@@ -388,6 +403,20 @@ def render_orders_solving_tab():
             "TONG_PHI_SHIP":         st.column_config.NumberColumn("Doanh Thu Ship", format="%,.0f đ"),
         }
     )
+
+    st.markdown("#### ⚡ Đơn Hỏa Tốc & Đơn Nặng")
+    urgent = raw["HOA_TOC"]
+    heavy_limit = st.number_input("⚖️ Ngưỡng đơn nặng (kg):", min_value=1.0, value=50.0, step=5.0, key="cfg_heavy_kg")
+    st.session_state["heavy_limit_kg"] = float(heavy_limit)
+    heavy = df_orders[df_orders["TOTAL_WEIGHT_KG"] > heavy_limit]
+    u1, u2, u3 = st.columns(3)
+    u1.metric("⚡ Đơn hỏa tốc", f"{int(urgent.sum())} đơn ({urgent.mean() * 100:.1f}%)")
+    u2.metric("📦 Không hỏa tốc", f"{int((~urgent).sum())} đơn ({(~urgent).mean() * 100:.1f}%)")
+    u3.metric("🚛 Đơn nặng", f"{len(heavy)} đơn / {heavy['TOTAL_WEIGHT_KG'].sum():,.0f} kg")
+    if not heavy.empty:
+        st.info("🚛 Đề xuất: điều đội xe lớn cho nhóm đơn nặng dưới đây (Tab 3 chỉ xếp các đơn này lên xe lớn).")
+        st.dataframe(heavy[["ORDER_ID", "CUSTOMER_NAME", "LOCATION", "BATCH", "SHIFT", "TOTAL_WEIGHT_KG", "TOTAL_VOLUME_M3"]],
+                     hide_index=True, use_container_width=True)
 
     # ========================================================================
     # 3. BẢNG ĐIỀU PHỐI CHI TIẾT ĐƠN HÀNG
