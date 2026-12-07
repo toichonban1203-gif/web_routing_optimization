@@ -23,6 +23,21 @@ def _min_to_hhmm(mins):
     return "%02d:%02d" % ((m // 60) % 24, m % 60)
 
 
+SHIFTS = [("Ca sáng", 360, 660, "#FFF4D6"), ("Ca chiều", 780, 1080, "#E3F0FF")]
+
+
+def _get_shifts():
+    windows = st.session_state.get("shift_windows") or {}
+    if not windows:
+        return SHIFTS
+    return [("Ca chiều" if "chiều" in k.lower() else "Ca sáng", a, b,
+             "#E3F0FF" if "chiều" in k.lower() else "#FFF4D6") for k, (a, b) in windows.items()]
+
+
+def _in_shift(start, end):
+    return any(a <= start and end <= b for _, a, b, _ in _get_shifts())
+
+
 def render_dispatch_timeline(routes, stops, key_suffix="default"):
     if not routes:
         return
@@ -34,6 +49,7 @@ def render_dispatch_timeline(routes, stops, key_suffix="default"):
 
     fig = go.Figure()
     labels, overlaps, all_starts, all_ends = [], [], [], []
+    violations = []
 
     for veh_id in sorted(routes_df["Mã Xe"].unique().tolist()):
         trips = []
@@ -68,16 +84,15 @@ def render_dispatch_timeline(routes, stops, key_suffix="default"):
 
             trip_stops = pd.DataFrame()
             if not stops_df.empty:
-                trip_stops = stops_df[
-                    (stops_df["Mã Xe"] == veh_id)
-                    & (stops_df["Mẻ Nhập Kho"] == r.get("Mẻ Nhập Kho", ""))
-                    & (stops_df["Cụm Địa Lý"] == r.get("Cụm Địa Lý", ""))
-                ].sort_values("Thứ Tự")
+                trip_stops = stops_df[stops_df["Mã Chuyến"] == r["Mã Chuyến"]].sort_values("Thứ Tự")
 
             time_txt = str(r["Giờ Xuất Phát"]) + " ➔ " + str(r["Giờ Về Kho"])
+            ok = _in_shift(s, e)
+            if not ok:
+                violations.append({"Xe": veh_id, "Chuyến": t_idx + 1, "Giờ chạy": time_txt})
             fig.add_trace(go.Bar(
                 orientation="h", base=[s], x=[max(e - s, 5)], y=[row], width=0.42,
-                marker=dict(color=color, opacity=0.35, line=dict(color=color, width=1.5)),
+                marker=dict(color=color, opacity=0.35, line=dict(color=color if ok else "#D93025", width=1.5 if ok else 3)),
                 showlegend=False, hoverinfo="text",
                 hovertext="<b>🚚 " + str(veh_id) + " — Chuyến " + str(t_idx + 1) + "</b><br>"
                 + str(r.get("Mẻ Nhập Kho", "")) + " - " + str(r.get("Cụm Địa Lý", "")) + "<br>"
@@ -86,7 +101,7 @@ def render_dispatch_timeline(routes, stops, key_suffix="default"):
             ))
             fig.add_annotation(
                 x=s, y=row - 0.38, xanchor="left", showarrow=False,
-                text="Chuyến %d · %d điểm · %s" % (t_idx + 1, len(trip_stops), time_txt),
+                text=("" if ok else "⚠️ ") + "Chuyến %d · %d điểm · %s" % (t_idx + 1, len(trip_stops), time_txt),
                 font=dict(size=11, color=color)
             )
 
@@ -112,8 +127,17 @@ def render_dispatch_timeline(routes, stops, key_suffix="default"):
     if overlaps:
         st.warning("⚠️ Xe có chuyến trùng giờ, cần kiểm tra lịch: " + ", ".join(overlaps))
 
-    min_t = int(max(0, min(all_starts) - 15) // 60) * 60
-    max_t = int(max(all_ends) // 60 + 1) * 60
+    if violations:
+        st.error("⚠️ Có %d chuyến không nằm trọn trong ca đã cài ở Tab 2." % len(violations))
+        st.dataframe(pd.DataFrame(violations), hide_index=True)
+
+    # Tô nền hai ca giao
+    for name, a, b, fill in _get_shifts():
+        fig.add_vrect(x0=a, x1=b, fillcolor=fill, opacity=0.6, line_width=0, layer="below",
+                      annotation_text=name, annotation_position="bottom left")
+
+    min_t = int(min(360, min(all_starts)) // 60) * 60
+    max_t = max(1080, int(-(-max(all_ends) // 60)) * 60)
     ticks = list(range(min_t, max_t + 1, 60))
 
     fig.update_layout(
@@ -124,8 +148,9 @@ def render_dispatch_timeline(routes, stops, key_suffix="default"):
                    range=[len(labels) - 0.5, -0.6], showgrid=False, zeroline=False),
         plot_bgcolor="#FFFFFF",
         paper_bgcolor="#FFFFFF",
-        margin=dict(l=10, r=10, t=40, b=10),
-        height=len(labels) * 70 + 70
+        margin=dict(l=10, r=10, t=40, b=30),
+        font=dict(family="Arial, sans-serif", size=12, color="#374151"),
+        height=len(labels) * 70 + 100
     )
 
     st.plotly_chart(fig, use_container_width=True, key="timeline_chart_" + str(key_suffix))
@@ -216,11 +241,7 @@ def render_routing_map(routes, stops, key_suffix="default"):
         batch_id = r_row.get("Mẻ Nhập Kho", "")
         cluster_id = r_row.get("Cụm Địa Lý", "")
 
-        trip_stops = f_stops[
-            (f_stops["Mã Xe"] == veh_id)
-            & (f_stops["Mẻ Nhập Kho"] == batch_id)
-            & (f_stops["Cụm Địa Lý"] == cluster_id)
-        ].sort_values("Thứ Tự")
+        trip_stops = f_stops[f_stops["Mã Chuyến"] == r_row["Mã Chuyến"]].sort_values("Thứ Tự")
 
         if trip_stops.empty:
             continue
