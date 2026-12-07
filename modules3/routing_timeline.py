@@ -30,111 +30,102 @@ def render_dispatch_timeline(routes, stops, key_suffix="default"):
     st.markdown("#### 🕒 Dòng Thời Gian Điều Phối Phương Tiện (Dispatch Timeline)")
     routes_df = pd.DataFrame(routes)
     stops_df = pd.DataFrame(stops) if stops else pd.DataFrame()
-
-    veh_list = sorted(routes_df["Mã Xe"].unique().tolist())
-    all_starts = [_hhmm_to_min(x) for x in routes_df["Giờ Xuất Phát"]]
-    all_ends = [_hhmm_to_min(x) for x in routes_df["Giờ Về Kho"]]
-    min_t = max(0.0, min(all_starts) - 15.0)
-    max_t = max(min_t + 60.0, max(all_ends) + 15.0)
+    show_nums = st.checkbox("Hiện số thứ tự điểm giao", value=False, key="tl_num_" + str(key_suffix))
 
     fig = go.Figure()
+    labels, overlaps, all_starts, all_ends = [], [], [], []
 
-    for v_idx, veh_id in enumerate(veh_list):
-        v_routes = routes_df[routes_df["Mã Xe"] == veh_id].copy()
-        v_routes["_start_m"] = v_routes["Giờ Xuất Phát"].apply(_hhmm_to_min)
-        v_routes = v_routes.sort_values("_start_m")
+    for veh_id in sorted(routes_df["Mã Xe"].unique().tolist()):
+        trips = []
+        for _, r in routes_df[routes_df["Mã Xe"] == veh_id].iterrows():
+            s = _hhmm_to_min(r["Giờ Xuất Phát"])
+            e = _hhmm_to_min(r["Giờ Về Kho"])
+            if e < s:  # chuyến chạy qua nửa đêm
+                e += 1440
+            trips.append((s, e, r))
+        trips.sort(key=lambda t: t[0])
 
-        for t_idx, (_, r_row) in enumerate(v_routes.iterrows()):
-            color = ROUTE_PALETTE[(v_idx + t_idx) % len(ROUTE_PALETTE)]
-            st_m = _hhmm_to_min(r_row["Giờ Xuất Phát"])
-            en_m = max(st_m + 5.0, _hhmm_to_min(r_row["Giờ Về Kho"]))
+        # Các chuyến trùng giờ được tách xuống dòng riêng
+        lane_ends, placed = [], []
+        for s, e, r in trips:
+            lane = next((i for i, end in enumerate(lane_ends) if end <= s), None)
+            if lane is None:
+                lane = len(lane_ends)
+                lane_ends.append(e)
+            else:
+                lane_ends[lane] = e
+            placed.append((s, e, r, lane))
+        base_row = len(labels)
+        labels += [str(veh_id) if i == 0 else str(veh_id) + " (trùng giờ)" for i in range(len(lane_ends))]
+        if len(lane_ends) > 1:
+            overlaps.append(str(veh_id))
 
-            hover_line = (
-                "<b>🚚 " + str(veh_id) + " (" + str(r_row.get("Loại Xe", "")) + ")</b><br>"
-                + "• " + str(r_row.get("Mẻ Nhập Kho", "")) + " - " + str(r_row.get("Cụm Địa Lý", "")) + "<br>"
-                + "• Thời gian: " + str(r_row["Giờ Xuất Phát"]) + " ➔ " + str(r_row["Giờ Về Kho"]) + "<br>"
-                + "• Lợi nhuận: " + "{:,.0f}".format(float(r_row.get("Lợi Nhuận Tuyến (VNĐ)", 0))) + " đ"
-            )
+        for t_idx, (s, e, r, lane) in enumerate(placed):
+            row = base_row + lane
+            color = ROUTE_PALETTE[t_idx % len(ROUTE_PALETTE)]
+            all_starts.append(s)
+            all_ends.append(e)
 
-            fig.add_trace(go.Scatter(
-                x=[st_m, en_m],
-                y=[veh_id, veh_id],
-                mode="lines",
-                line=dict(color=color, width=5),
-                showlegend=False,
-                hoverinfo="text",
-                hovertext=hover_line
-            ))
-
-            fig.add_trace(go.Scatter(
-                x=[st_m, en_m],
-                y=[veh_id, veh_id],
-                mode="markers+text",
-                marker=dict(symbol="square", size=14, color="#FFFFFF", line=dict(color="#374151", width=1.5)),
-                text=["🏭", "🏭"],
-                textposition="middle center",
-                showlegend=False,
-                hoverinfo="text",
-                hovertext="🏭 Kho: " + str(r_row.get("Kho Xuất Phát", ""))
-            ))
-
+            trip_stops = pd.DataFrame()
             if not stops_df.empty:
                 trip_stops = stops_df[
                     (stops_df["Mã Xe"] == veh_id)
-                    & (stops_df["Mẻ Nhập Kho"] == r_row.get("Mẻ Nhập Kho", ""))
-                    & (stops_df["Cụm Địa Lý"] == r_row.get("Cụm Địa Lý", ""))
+                    & (stops_df["Mẻ Nhập Kho"] == r.get("Mẻ Nhập Kho", ""))
+                    & (stops_df["Cụm Địa Lý"] == r.get("Cụm Địa Lý", ""))
                 ].sort_values("Thứ Tự")
 
-                if not trip_stops.empty:
-                    stop_xs = [
-                        (_hhmm_to_min(s["Giờ Đến"]) + _hhmm_to_min(s["Giờ Rời"])) / 2.0
-                        for _, s in trip_stops.iterrows()
-                    ]
-                    stop_nums = [str(int(s["Thứ Tự"])) for _, s in trip_stops.iterrows()]
-                    stop_hovers = []
-                    for _, s in trip_stops.iterrows():
-                        h_txt = (
-                            "<b>📦 Điểm #" + str(int(s["Thứ Tự"])) + " — " + str(s["Mã Đơn"]) + "</b><br>"
-                            + "• Khách: " + str(s["Khách Hàng"]) + "<br>"
-                            + "• Giờ giao: " + str(s["Giờ Đến"]) + " ➔ " + str(s["Giờ Rời"]) + "<br>"
-                            + "• Phí ship: " + "{:,.0f}".format(float(s.get("Phí Ship (VNĐ)", 0))) + " đ"
-                            + " | COD: " + "{:,.0f}".format(float(s.get("Tiền COD (VNĐ)", 0))) + " đ"
-                        )
-                        stop_hovers.append(h_txt)
+            time_txt = str(r["Giờ Xuất Phát"]) + " ➔ " + str(r["Giờ Về Kho"])
+            fig.add_trace(go.Bar(
+                orientation="h", base=[s], x=[max(e - s, 5)], y=[row], width=0.42,
+                marker=dict(color=color, opacity=0.35, line=dict(color=color, width=1.5)),
+                showlegend=False, hoverinfo="text",
+                hovertext="<b>🚚 " + str(veh_id) + " — Chuyến " + str(t_idx + 1) + "</b><br>"
+                + str(r.get("Mẻ Nhập Kho", "")) + " - " + str(r.get("Cụm Địa Lý", "")) + "<br>"
+                + "Thời gian: " + time_txt + "<br>"
+                + "Lợi nhuận: {:,.0f} đ".format(float(r.get("Lợi Nhuận Tuyến (VNĐ)", 0)))
+            ))
+            fig.add_annotation(
+                x=s, y=row - 0.38, xanchor="left", showarrow=False,
+                text="Chuyến %d · %d điểm · %s" % (t_idx + 1, len(trip_stops), time_txt),
+                font=dict(size=11, color=color)
+            )
 
-                    fig.add_trace(go.Scatter(
-                        x=stop_xs,
-                        y=[veh_id] * len(stop_xs),
-                        mode="markers+text",
-                        marker=dict(symbol="square", size=16, color="#FFFFFF", line=dict(color=color, width=1.8)),
-                        text=stop_nums,
-                        textfont=dict(size=9, color="#111827"),
-                        textposition="middle center",
-                        showlegend=False,
-                        hoverinfo="text",
-                        hovertext=stop_hovers
-                    ))
+            xs, nums, hovers = [], [], []
+            for _, p in trip_stops.iterrows():
+                x = (_hhmm_to_min(p["Giờ Đến"]) + _hhmm_to_min(p["Giờ Rời"])) / 2.0
+                xs.append(x + 1440 if x < s and e > 1440 else x)
+                nums.append(str(int(p["Thứ Tự"])))
+                hovers.append(
+                    "<b>📦 Điểm #" + nums[-1] + " — " + str(p["Mã Đơn"]) + "</b><br>"
+                    + "Khách: " + str(p["Khách Hàng"]) + "<br>"
+                    + "Giờ giao: " + str(p["Giờ Đến"]) + " ➔ " + str(p["Giờ Rời"])
+                )
+            if xs:
+                fig.add_trace(go.Scatter(
+                    x=xs, y=[row] * len(xs),
+                    mode="markers+text" if show_nums else "markers",
+                    marker=dict(size=8, color=color, line=dict(color="#FFFFFF", width=1)),
+                    text=nums, textposition="bottom center", textfont=dict(size=9),
+                    showlegend=False, hoverinfo="text", hovertext=hovers
+                ))
 
-    tick_vals = list(range(int(min_t // 30) * 30, int(max_t) + 31, 30))
-    tick_text = [_min_to_hhmm(v) for v in tick_vals]
+    if overlaps:
+        st.warning("⚠️ Xe có chuyến trùng giờ, cần kiểm tra lịch: " + ", ".join(overlaps))
+
+    min_t = int(max(0, min(all_starts) - 15) // 60) * 60
+    max_t = int(max(all_ends) // 60 + 1) * 60
+    ticks = list(range(min_t, max_t + 1, 60))
 
     fig.update_layout(
-        xaxis=dict(
-            tickmode="array",
-            tickvals=tick_vals,
-            ticktext=tick_text,
-            side="top",
-            gridcolor="#E5E7EB",
-            range=[min_t, max_t]
-        ),
-        yaxis=dict(
-            autorange="reversed",
-            gridcolor="#F3F4F6"
-        ),
+        barmode="overlay",
+        xaxis=dict(tickmode="array", tickvals=ticks, ticktext=[_min_to_hhmm(v) for v in ticks],
+                   side="top", gridcolor="#E5E7EB", range=[min_t, max_t]),
+        yaxis=dict(tickmode="array", tickvals=list(range(len(labels))), ticktext=labels,
+                   range=[len(labels) - 0.5, -0.6], showgrid=False, zeroline=False),
         plot_bgcolor="#FFFFFF",
         paper_bgcolor="#FFFFFF",
         margin=dict(l=10, r=10, t=40, b=10),
-        height=max(260, len(veh_list) * 65 + 70)
+        height=len(labels) * 70 + 70
     )
 
     st.plotly_chart(fig, use_container_width=True, key="timeline_chart_" + str(key_suffix))
