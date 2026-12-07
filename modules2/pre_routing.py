@@ -17,10 +17,10 @@ DAYS_SPEC = [
     ("CN", "Chủ Nhật", ["chủ nhật", "chu nhat", "cn", "sun", "thứ 8"])
 ]
 SHIFTS_SPEC = [
-    ("CA1", "🌅 Ca 1 (Sớm)",     ["ca 1", "ca1", "ca sớm", "sớm", "early"]),
-    ("CA2", "☀️ Ca 2 (Trưa)",    ["ca 2", "ca2", "ca trưa", "trưa", "noon"]),
-    ("CA3", "🌤️ Ca 3 (Chiều)",   ["ca 3", "ca3", "ca chiều", "chiều", "afternoon"]),
-    ("CA4", "🌆 Ca 4 (Chập tối)", ["ca 4", "ca4", "ca chập tối", "chập tối", "tối", "evening"])
+    ("CA1", "🌅 Khung GT 1 (Sớm)",     ["ca 1", "ca1", "ca sớm", "sớm", "early"]),
+    ("CA2", "☀️ Khung GT 2 (Trưa)",    ["ca 2", "ca2", "ca trưa", "trưa", "noon"]),
+    ("CA3", "🌤️ Khung GT 3 (Chiều)",   ["ca 3", "ca3", "ca chiều", "chiều", "afternoon"]),
+    ("CA4", "🌆 Khung GT 4 (Chập tối)", ["ca 4", "ca4", "ca chập tối", "chập tối", "tối", "evening"])
 ]
 TIMELINE_COLS = [f"{d}_{s}" for d, _, _ in DAYS_SPEC for s, _, _ in SHIFTS_SPEC]
 
@@ -139,6 +139,7 @@ def render_pre_routing_tab():
 
     # 2. Ma trận hệ số tắc đường theo Phường (7 Ngày × 4 Khung)
     st.markdown("### 🚦 2. Ma Trận Hệ Số Tắc Đường Theo Phường (7 Ngày × 4 Khung)")
+    st.caption("🚦 *Khung giao thông (GT) chỉ dùng để tính tắc đường, không phải ca giao hàng hay mẻ nhập kho.*")
     st.caption("📍 *Mỗi phường là 1 hàng ngang, trải dài qua 28 cột từ Thứ 2 đến Chủ Nhật.*")
 
     base_patterns = [[2.2, 1.6, 1.5, 1.8], [4.0, 2.8, 2.4, 3.2], [1.4, 1.15, 1.25, 1.5], [1.15, 1.05, 1.1, 1.2]]
@@ -167,7 +168,7 @@ def render_pre_routing_tab():
         for d_code, _, _ in DAYS_SPEC:
             for s_code, _, _ in SHIFTS_SPEC:
                 col_cfg[f"{d_code}_{s_code}"] = st.column_config.NumberColumn(
-                    f"{d_code} | Ca {s_code[-1]}", min_value=1.0, max_value=10.0, step=0.05, format="%.2f"
+                    f"{d_code} | GT {s_code[-1]}", min_value=1.0, max_value=10.0, step=0.05, format="%.2f"
                 )
         raw_df = st.data_editor(pd.DataFrame(seed_data), num_rows="dynamic", column_config=col_cfg, key="traffic_editor_horiz")
     else:
@@ -247,7 +248,7 @@ def render_pre_routing_tab():
         }
         for d_code, _, _ in DAYS_SPEC:
             for s_code, _, _ in SHIFTS_SPEC:
-                disp_cfg[f"{d_code}_{s_code}"] = st.column_config.NumberColumn(f"{d_code} | Ca {s_code[-1]}", format="%.2f")
+                disp_cfg[f"{d_code}_{s_code}"] = st.column_config.NumberColumn(f"{d_code} | GT {s_code[-1]}", format="%.2f")
 
         edited_tf_df = st.data_editor(
             df_view, num_rows="dynamic", use_container_width=True,
