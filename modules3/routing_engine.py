@@ -673,4 +673,75 @@ def render_routing_engine_tab():
         batch_df = pd.DataFrame(view["batch_summary"])
         cluster_df = pd.DataFrame(view["cluster_summary"])
 
-        if not res["ok"] or not res["
+        if not res["ok"] or not res["routes"]:
+            st.warning("⚠️ OR-Tools không tìm được phương án phù hợp. Hãy kiểm tra tải trọng xe hoặc tăng thời gian giải!")
+            return
+
+        routes_df = pd.DataFrame(res["routes"])
+        stops_df = pd.DataFrame(res["stops"])
+
+        st.divider()
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Tổng Lượt Xe Chạy", f"{len(routes_df)} lượt")
+        k2.metric("Quãng Đường OSRM Gốc", f"{routes_df['Quãng Đường OSRM (km)'].sum():,.1f} km")
+        k3.metric("Quãng Đường Quy Đổi K_ij", f"{routes_df['Quãng Đường Quy Đổi K_ij (km)'].sum():,.1f} km")
+        k4.metric("Tổng Chi Phí Toàn Ngày", f"{routes_df['Chi Phí Dự Kiến (VNĐ)'].sum():,.0f} đ")
+
+        if res["unassigned"]:
+            st.warning(f"⚠️ Có **{len(res['unassigned'])} đơn** chưa xếp được do vượt sức chứa hạm đội trong cụm: `{', '.join(res['unassigned'])}`")
+
+        # Tầng 1: Tổng hợp theo Ca
+        st.markdown("### 🌅 1. Tổng Hợp Theo CA GIAO (Thứ tự chạy: Sáng ➔ Chiều ➔ Đêm)")
+        st.dataframe(shift_df, use_container_width=True, hide_index=True)
+
+        # Tầng 2: Tổng hợp theo Mẻ trong từng Ca
+        st.markdown("### 🗂️ 2. Tổng Hợp Theo MẺ NHẬP KHO (Thứ tự nhập kho: Sớm ➔ Muộn)")
+        st.dataframe(batch_df, use_container_width=True, hide_index=True)
+
+        # Tầng 3: Tổng hợp theo Cụm K-Means / K-Medoids
+        st.markdown("### 🧭 3. Chi Tiết Phân Cụm Địa Lý Trong Từng Mẻ")
+        st.dataframe(cluster_df, use_container_width=True, hide_index=True)
+
+        # Tầng 4: Bộ lọc & Dòng thời gian điều phối trực quan + Bảng chi tiết
+        st.divider()
+        st.markdown("### 🕒 4. Dòng Thời Gian Điều Phối & Lộ Trình Chi Tiết")
+        f1, f2 = st.columns(2)
+        sel_shift = f1.selectbox("Lọc theo Ca:", ["Tất cả các ca", *shift_df["Ca Giao"].tolist()], key="m3_res_shift")
+        avail_batches = batch_df["Mẻ Nhập Kho"].unique().tolist() if sel_shift == "Tất cả các ca" else batch_df[batch_df["Ca Giao"] == sel_shift]["Mẻ Nhập Kho"].unique().tolist()
+        sel_batch = f2.selectbox("Lọc theo Mẻ:", ["Tất cả các mẻ", *avail_batches], key="m3_res_batch")
+
+        disp_routes = routes_df.copy()
+        disp_stops = stops_df.copy()
+        if sel_shift != "Tất cả các ca":
+            disp_routes = disp_routes[disp_routes["Ca Giao"] == sel_shift]
+            disp_stops = disp_stops[disp_stops["Ca Giao"] == sel_shift]
+        if sel_batch != "Tất cả các mẻ":
+            disp_routes = disp_routes[disp_routes["Mẻ Nhập Kho"] == sel_batch]
+            disp_stops = disp_stops[disp_stops["Mẻ Nhập Kho"] == sel_batch]
+
+        # Gọi component giao diện Timeline từ routing_timeline.py
+        render_dispatch_timeline(
+            disp_routes.to_dict("records"),
+            disp_stops.to_dict("records"),
+            key_suffix=f"{sel_shift}_{sel_batch}"
+        )
+
+        st.markdown("#### 🚚 Bảng Điều Phối Tuyến Xe")
+        st.dataframe(disp_routes, use_container_width=True, hide_index=True)
+
+        with st.expander("📋 Xem Chi Tiết Thứ Tự & Giờ Dự Kiến Từng Điểm Giao Hàng", expanded=True):
+            st.dataframe(disp_stops, use_container_width=True, hide_index=True)
+
+        st.download_button(
+            label="⬇️ Tải Kế Hoạch Định Tuyến Đa Tầng (ROUTING_PLAN_HIERARCHICAL.xlsx)",
+            data=_build_hierarchical_excel(
+                view["shift_summary"],
+                view["batch_summary"],
+                view["cluster_summary"],
+                res["routes"],
+                res["stops"]
+            ),
+            file_name="ROUTING_PLAN_HIERARCHICAL.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary"
+        )
