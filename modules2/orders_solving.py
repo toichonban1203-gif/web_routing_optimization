@@ -24,14 +24,7 @@ PROVINCE_KEYWORDS = {
     "Phú Thọ":     ["phú thọ", "phu tho"]
 }
 
-SHIFT_OPTIONS = [
-    "Ca Sáng (06:00 - 12:00)",
-    "Ca Chiều (13:00 - 17:30)",
-    "Ca Đêm (18:00 - 22:00)"
-]
-
 def detect_province(location_str: str) -> str:
-    """Trích xuất Tỉnh/Thành phố từ chuỗi địa chỉ."""
     if not location_str or pd.isna(location_str):
         return "Chưa xác định"
     loc_clean = str(location_str).lower()
@@ -40,17 +33,19 @@ def detect_province(location_str: str) -> str:
             return province
     return "Tỉnh/Thành khác"
 
-def normalize_shift(shift_raw) -> str:
-    """Chuẩn hóa tên ca về định dạng kèm khung giờ bắt đầu - kết thúc."""
+def _get_shift_labels(m_start: dt.time, m_end: dt.time, a_start: dt.time, a_end: dt.time) -> tuple[str, str]:
+    m_lbl = f"Ca Sáng ({m_start.strftime('%H:%M')} - {m_end.strftime('%H:%M')})"
+    a_lbl = f"Ca Chiều ({a_start.strftime('%H:%M')} - {a_end.strftime('%H:%M')})"
+    return m_lbl, a_lbl
+
+def normalize_shift_two_only(shift_raw, morning_lbl: str, afternoon_lbl: str) -> str:
+    """Chuẩn hóa mọi giá trị ca về đúng 2 ca: Ca Sáng hoặc Ca Chiều."""
     s = str(shift_raw or "").strip().lower()
-    if any(k in s for k in ["chiều", "pm", "13:00", "17:30"]):
-        return SHIFT_OPTIONS[1]
-    if any(k in s for k in ["đêm", "tối", "flexible", "night", "18:00", "22:00"]):
-        return SHIFT_OPTIONS[2]
-    return SHIFT_OPTIONS[0]
+    if any(k in s for k in ["chiều", "pm", "tối", "đêm", "13:", "14:", "15:", "16:", "17:", "18:"]):
+        return afternoon_lbl
+    return morning_lbl
 
 def _suggest_batch_count(df: pd.DataFrame) -> tuple[int, str]:
-    """Đề xuất số mẻ tối ưu (không ép cứng) dựa trên tổng tải trọng/thể tích so với hạm đội xe hoặc số lượng đơn."""
     n_orders = len(df)
     if n_orders <= 1:
         return 1, "Pool có 1 đơn hàng nên đề xuất gom 1 mẻ."
@@ -60,7 +55,6 @@ def _suggest_batch_count(df: pd.DataFrame) -> tuple[int, str]:
 
     fleet_df = st.session_state.get("fleet_final_df")
     if fleet_df is not None and not fleet_df.empty:
-        # Tính tổng sức chứa 1 lượt của toàn hạm đội xe (nếu có cột tải trọng/thể tích)
         wt_cols = [c for c in fleet_df.columns if "WEIGHT" in c.upper() or "PAYLOAD" in c.upper() or "CAP_KG" in c.upper()]
         vol_cols = [c for c in fleet_df.columns if "VOL" in c.upper() or "CBM" in c.upper() or "CAP_M3" in c.upper()]
         qty_cols = [c for c in fleet_df.columns if "QTY" in c.upper() or "COUNT" in c.upper() or "SL" in c.upper()]
@@ -76,40 +70,61 @@ def _suggest_batch_count(df: pd.DataFrame) -> tuple[int, str]:
             ratios.append(total_vol / fleet_vol)
 
         if ratios:
-            est = max(1, min(n_orders, math.ceil(max(ratios))))
-            return est, f"Dựa trên tỷ lệ tổng hàng ({total_wt:,.0f} kg / {total_vol:,.2f} m³) so với sức chứa 1 lượt của đội xe."
+            est = max(2, min(n_orders, math.ceil(max(ratios))))
+            return est, f"Dựa trên tổng hàng ({total_wt:,.1f} kg / {total_vol:,.2f} m³) so với sức chứa 1 lượt của đội xe."
 
-    # Fallback: đề xuất theo mật độ ~12-15 đơn/mẻ hoặc theo số ca thực tế có đơn
-    active_shifts = max(1, df["SHIFT"].nunique())
-    est = max(active_shifts, min(n_orders, math.ceil(n_orders / 12)))
-    return est, f"Dựa trên quy mô {n_orders} đơn hàng và {active_shifts} ca giao thực tế (~12 đơn/mẻ)."
+    est = max(2, min(n_orders, math.ceil(n_orders / 45)))
+    return est, f"Dựa trên quy mô {n_orders} đơn hàng chia đều cho 2 ca Sáng & Chiều."
 
-def _build_default_batch_schedule(num_batches: int) -> pd.DataFrame:
-    """Tạo khung giờ nhập kho mặc định (Đơn đầu tiên -> Đơn cuối cùng) chia đều từ 06:00 đến 20:00."""
-    start_base = dt.datetime(2026, 1, 1, 6, 0)
-    total_minutes = 14 * 60  # 06:00 -> 20:00
-    step_mins = max(30, total_minutes // max(1, num_batches))
+def _build_default_batch_schedule(
+    num_batches: int,
+    m_start: dt.time, m_end: dt.time,
+    a_start: dt.time, a_end: dt.time
+) -> pd.DataFrame:
+    """Sinh khung giờ nhập kho mặc định phân bổ trong 2 khung Ca Sáng & Ca Chiều."""
+    m_s_min = m_start.hour * 60 + m_start.minute
+    m_e_min = max(m_s_min + 30, m_end.hour * 60 + m_end.minute)
+    a_s_min = a_start.hour * 60 + a_start.minute
+    a_e_min = max(a_s_min + 30, a_end.hour * 60 + a_end.minute)
+
+    n_morning = math.ceil(num_batches / 2)
+    n_afternoon = max(0, num_batches - n_morning)
 
     rows = []
-    for i in range(num_batches):
-        t_start = start_base + dt.timedelta(minutes=i * step_mins)
-        t_end = min(dt.datetime(2026, 1, 1, 22, 0), t_start + dt.timedelta(minutes=step_mins))
+    # Các mẻ Ca Sáng
+    step_m = max(15, (m_e_min - m_s_min) // max(1, n_morning))
+    for i in range(n_morning):
+        st_m = m_s_min + i * step_m
+        en_m = min(m_e_min, st_m + step_m)
         rows.append({
-            "BATCH_ID":   f"Mẻ {i + 1}",
-            "START_TIME": t_start.time(),
-            "END_TIME":   t_end.time(),
-            "NOTE":       f"Đợt nhập kho #{i + 1}"
+            "BATCH_ID":   f"Mẻ {len(rows) + 1}",
+            "START_TIME": dt.time((st_m // 60) % 24, st_m % 60),
+            "END_TIME":   dt.time((en_m // 60) % 24, en_m % 60),
+            "NOTE":       "Đợt nhập kho Ca Sáng"
         })
+
+    # Các mẻ Ca Chiều
+    if n_afternoon > 0:
+        step_a = max(15, (a_e_min - a_s_min) // n_afternoon)
+        for j in range(n_afternoon):
+            st_a = a_s_min + j * step_a
+            en_a = min(a_e_min, st_a + step_a)
+            rows.append({
+                "BATCH_ID":   f"Mẻ {len(rows) + 1}",
+                "START_TIME": dt.time((st_a // 60) % 24, st_a % 60),
+                "END_TIME":   dt.time((en_a // 60) % 24, en_a % 60),
+                "NOTE":       "Đợt nhập kho Ca Chiều"
+            })
+
     return pd.DataFrame(rows)
 
 def _assign_orders_to_batches(df: pd.DataFrame, batch_names: list[str]) -> pd.Series:
-    """Phân bổ đơn hàng vào các mẻ theo thứ tự ưu tiên Ca giao -> Tỉnh/Thành để gom tuyến gọn."""
     k = len(batch_names)
     if k <= 1 or df.empty:
         return pd.Series([batch_names[0]] * len(df), index=df.index)
 
-    # Sắp xếp theo Ca và Tỉnh để các đơn cùng khung giờ/khu vực nằm cùng mẻ
-    sorted_idx = df.sort_values(by=["SHIFT", "PROVINCE", "ORDER_ID"]).index
+    sort_cols = [c for c in ["SHIFT", "INBOUND_TIME", "PROVINCE", "ORDER_ID"] if c in df.columns]
+    sorted_idx = df.sort_values(by=sort_cols).index
     chunks = np.array_split(sorted_idx, k)
     assigned = pd.Series(index=df.index, dtype="object")
     for b_name, idx_chunk in zip(batch_names, chunks):
@@ -117,7 +132,6 @@ def _assign_orders_to_batches(df: pd.DataFrame, batch_names: list[str]) -> pd.Se
     return assigned
 
 def _render_pie(df: pd.DataFrame, group_col: str, title: str, values_col: str = None, palette=None):
-    """Hàm vẽ biểu đồ tròn dùng chung."""
     if values_col:
         agg = df.groupby(group_col, as_index=False)[values_col].sum()
     else:
@@ -137,22 +151,43 @@ def _render_pie(df: pd.DataFrame, group_col: str, title: str, values_col: str = 
 
 def render_orders_solving_tab():
     st.header("🧩 Phân Tích Đơn Hàng, Chia Mẻ Nhập Kho & Ca Giao (Orders Solving)")
-    st.caption("📊 *Lấy dữ liệu từ Pool Đơn hàng, đề xuất & tùy chỉnh số mẻ nhập kho (giờ đơn đầu → đơn cuối), đồng thời theo dõi tải trọng từng mẻ.*")
+    st.caption("📊 *Chỉ áp dụng 2 ca vận hành (Ca Sáng & Ca Chiều — tùy chỉnh linh hoạt khung giờ), đề xuất chia mẻ và theo dõi tải trọng từng mẻ.*")
 
     if "ord_final_df" not in st.session_state or st.session_state["ord_final_df"].empty:
-        st.warning("⚠️ Chưa tìm thấy dữ liệu Đơn hàng trong Pool. Vui lòng hoàn tất **Bước 4: Khai báo Đơn hàng** trước!")
+        st.warning("⚠️ Chưa tìm thấy dữ liệu Đơn hàng sạch trong Pool. Vui lòng hoàn tất **Bước 4: Khai báo Đơn hàng** trước!")
         return
 
+    # ========================================================================
+    # 0. CẤU HÌNH KHUNG GIỜ LINH HOẠT CHO 2 CA (SÁNG & CHIỀU)
+    # ========================================================================
+    st.markdown("### ⏰ 0. Thiết Lập Khung Giờ Ca Sáng & Ca Chiều (Linh Hoạt)")
+    sc1, sc2, sc3, sc4 = st.columns(4)
+    m_start = sc1.time_input("🌅 Bắt đầu Ca Sáng:", value=dt.time(6, 0), key="cfg_m_start")
+    m_end   = sc2.time_input("🌅 Kết thúc Ca Sáng:", value=dt.time(11, 0), key="cfg_m_end")
+    a_start = sc3.time_input("🌇 Bắt đầu Ca Chiều:", value=dt.time(13, 0), key="cfg_a_start")
+    a_end   = sc4.time_input("🌇 Kết thúc Ca Chiều:", value=dt.time(18, 0), key="cfg_a_end")
+
+    morning_lbl, afternoon_lbl = _get_shift_labels(m_start, m_end, a_start, a_end)
+    shift_options = [morning_lbl, afternoon_lbl]
+
+    # Lưu khung giờ 2 ca vào session_state để Module 3 (Routing) dùng đồng bộ
+    st.session_state["shift_windows"] = {
+        morning_lbl:   (m_start.hour * 60 + m_start.minute, m_end.hour * 60 + m_end.minute),
+        afternoon_lbl: (a_start.hour * 60 + a_start.minute, a_end.hour * 60 + a_end.minute),
+    }
+
     needed_cols = [
-        "ORDER_ID", "CUSTOMER_NAME", "LOCATION", "SHIFT", "PRODUCT_ID",
-        "QUANTITY", "TOTAL_VOLUME_M3", "TOTAL_WEIGHT_KG", "TYPE"
+        "ORDER_ID", "CUSTOMER_NAME", "LOCATION", "INBOUND_TIME", "SHIFT", "PRODUCT_ID",
+        "QUANTITY", "TOTAL_VOLUME_M3", "TOTAL_WEIGHT_KG", "SHIPPING_FEE", "COD_AMOUNT", "TYPE"
     ]
     df_orders = st.session_state["ord_final_df"].reindex(columns=needed_cols)
     df_orders["TOTAL_VOLUME_M3"] = to_float_series(df_orders["TOTAL_VOLUME_M3"])
     df_orders["TOTAL_WEIGHT_KG"] = to_float_series(df_orders["TOTAL_WEIGHT_KG"])
+    df_orders["SHIPPING_FEE"]    = to_float_series(df_orders["SHIPPING_FEE"])
+    df_orders["COD_AMOUNT"]      = to_float_series(df_orders["COD_AMOUNT"])
     df_orders["QUANTITY"]        = np.maximum(1, np.trunc(to_float_series(df_orders["QUANTITY"]))).astype("int64")
     df_orders["PROVINCE"]        = df_orders["LOCATION"].apply(detect_province)
-    df_orders["SHIFT"]           = df_orders["SHIFT"].apply(normalize_shift)
+    df_orders["SHIFT"]           = df_orders["SHIFT"].apply(lambda x: normalize_shift_two_only(x, morning_lbl, afternoon_lbl))
 
     # ========================================================================
     # 1. CHIA MẺ NHẬP KHO & KHUNG GIỜ (ĐỀ XUẤT + TÙY CHỈNH LINH HOẠT)
@@ -175,10 +210,9 @@ def render_orders_solving_tab():
         )
         auto_split = st.button("🔄 Tự động chia đều đơn vào các mẻ", use_container_width=True, key="btn_auto_split_batch")
 
-    # Khởi tạo hoặc cập nhật bảng khung giờ từng mẻ khi số mẻ thay đổi
     sched_key = "solving_batch_schedule_df"
     if sched_key not in st.session_state or len(st.session_state[sched_key]) != num_batches:
-        st.session_state[sched_key] = _build_default_batch_schedule(num_batches)
+        st.session_state[sched_key] = _build_default_batch_schedule(num_batches, m_start, m_end, a_start, a_end)
 
     with col_b2:
         st.caption("⏰ **Cấu hình khung giờ nhập kho cho từng mẻ** *(Chỉnh trực tiếp giờ đơn đầu tiên & đơn cuối cùng)*:")
@@ -199,7 +233,6 @@ def render_orders_solving_tab():
 
     batch_names = edited_schedule["BATCH_ID"].tolist()
 
-    # Phân bổ hoặc giữ nguyên mẻ đã gán cho từng đơn hàng
     if (
         "BATCH" not in st.session_state["ord_final_df"].columns
         or auto_split
@@ -211,8 +244,11 @@ def render_orders_solving_tab():
     else:
         df_orders["BATCH"] = st.session_state["ord_final_df"]["BATCH"].fillna(batch_names[0])
 
+    # Cập nhật luôn SHIFT chuẩn 2 ca về session_state
+    st.session_state["ord_final_df"]["SHIFT"] = df_orders["SHIFT"]
+
     # ========================================================================
-    # 2. BẢNG TỔNG HỢP CHI TIẾT TỪNG MẺ (SỐ ĐƠN, TỔNG TRỌNG TẢI, KHUNG GIỜ)
+    # 2. BẢNG TỔNG HỢP CHI TIẾT TỪNG MẺ
     # ========================================================================
     st.markdown("#### 📦 Tổng Hợp Chi Tiết Từng Mẻ Nhập Kho")
     batch_agg = (
@@ -222,6 +258,7 @@ def render_orders_solving_tab():
             TONG_KIEN=("QUANTITY", "sum"),
             TONG_THE_TICH_M3=("TOTAL_VOLUME_M3", "sum"),
             TONG_TRONG_TAI_KG=("TOTAL_WEIGHT_KG", "sum"),
+            TONG_PHI_SHIP=("SHIPPING_FEE", "sum"),
         )
     )
     batch_summary = pd.merge(
@@ -233,21 +270,20 @@ def render_orders_solving_tab():
     ).drop(columns=["BATCH"])
 
     batch_summary[["SO_DON", "TONG_KIEN"]] = batch_summary[["SO_DON", "TONG_KIEN"]].fillna(0).astype(int)
-    batch_summary[["TONG_THE_TICH_M3", "TONG_TRONG_TAI_KG"]] = batch_summary[["TONG_THE_TICH_M3", "TONG_TRONG_TAI_KG"]].fillna(0.0)
+    batch_summary[["TONG_THE_TICH_M3", "TONG_TRONG_TAI_KG", "TONG_PHI_SHIP"]] = batch_summary[["TONG_THE_TICH_M3", "TONG_TRONG_TAI_KG", "TONG_PHI_SHIP"]].fillna(0.0)
     batch_summary["KHUNG_GIO_NHAP_KHO"] = batch_summary.apply(
         lambda r: f"{r['START_TIME'].strftime('%H:%M')} ➔ {r['END_TIME'].strftime('%H:%M')}"
         if pd.notna(r["START_TIME"]) and pd.notna(r["END_TIME"]) else "—",
         axis=1
     )
 
-    # Lưu khung giờ nhập kho vào ord_final_df để đồng bộ sang Tab Routing
     time_map = dict(zip(batch_summary["BATCH_ID"], batch_summary["KHUNG_GIO_NHAP_KHO"]))
     st.session_state["ord_final_df"]["BATCH_WINDOW"] = st.session_state["ord_final_df"]["BATCH"].map(time_map)
 
     st.dataframe(
         batch_summary[[
             "BATCH_ID", "KHUNG_GIO_NHAP_KHO", "SO_DON", "TONG_KIEN",
-            "TONG_THE_TICH_M3", "TONG_TRONG_TAI_KG", "NOTE"
+            "TONG_THE_TICH_M3", "TONG_TRONG_TAI_KG", "TONG_PHI_SHIP", "NOTE"
         ]],
         use_container_width=True,
         hide_index=True,
@@ -258,12 +294,13 @@ def render_orders_solving_tab():
             "TONG_KIEN":         st.column_config.NumberColumn("Tổng SL/Kiện", format="%d"),
             "TONG_THE_TICH_M3":  st.column_config.NumberColumn("Tổng Thể Tích (m³)", format="%.3f m³"),
             "TONG_TRONG_TAI_KG": st.column_config.NumberColumn("Tổng Trọng Tải (kg)", format="%.1f kg"),
+            "TONG_PHI_SHIP":     st.column_config.NumberColumn("Doanh Thu Cước (VNĐ)", format="%,.0f đ"),
             "NOTE":              st.column_config.TextColumn("Ghi Chú"),
         }
     )
 
     # ========================================================================
-    # 3. BỘ LỌC & BẢNG ĐIỀU PHỐI TRỰC TIẾP ĐƠN HÀNG (MẺ + CA GIAO)
+    # 3. BỘ LỌC & BẢNG ĐIỀU PHỐI TRỰC TIẾP ĐƠN HÀNG (MẺ + 2 CA GIAO)
     # ========================================================================
     st.divider()
     st.markdown("### 📋 2. Bảng Điều Phối Chi Tiết Đơn Hàng (Theo Mẻ & Ca Giao)")
@@ -279,7 +316,7 @@ def render_orders_solving_tab():
     with f2:
         selected_shift = st.selectbox(
             "⏰ Lọc theo Ca giao hàng:",
-            options=["Tất cả các ca", *SHIFT_OPTIONS],
+            options=["Tất cả các ca", *shift_options],
             index=0,
             key="solving_filter_shift"
         )
@@ -296,7 +333,7 @@ def render_orders_solving_tab():
 
     display_cols = [
         "BATCH", "ORDER_ID", "CUSTOMER_NAME", "LOCATION", "PROVINCE", "SHIFT",
-        "PRODUCT_ID", "QUANTITY", "TOTAL_VOLUME_M3", "TOTAL_WEIGHT_KG", "TYPE"
+        "PRODUCT_ID", "QUANTITY", "TOTAL_VOLUME_M3", "TOTAL_WEIGHT_KG", "SHIPPING_FEE"
     ]
     locked_cols = [c for c in display_cols if c not in ("SHIFT", "BATCH")]
 
@@ -311,17 +348,16 @@ def render_orders_solving_tab():
             "CUSTOMER_NAME":   st.column_config.TextColumn("Khách Hàng"),
             "LOCATION":        st.column_config.TextColumn("Địa Chỉ Giao"),
             "PROVINCE":        st.column_config.TextColumn("Tỉnh/Thành"),
-            "SHIFT":           st.column_config.SelectboxColumn("⏰ Ca Giao", options=SHIFT_OPTIONS, required=True, width="medium"),
-            "PRODUCT_ID":      st.column_config.TextColumn("Mã SP / Hàng"),
+            "SHIFT":           st.column_config.SelectboxColumn("⏰ Ca Giao", options=shift_options, required=True, width="medium"),
+            "PRODUCT_ID":      st.column_config.TextColumn("Loại Hàng / SP"),
             "QUANTITY":        st.column_config.NumberColumn("Số Lượng", format="%d"),
             "TOTAL_VOLUME_M3": st.column_config.NumberColumn("Thể Tích (m³)", format="%.4f"),
             "TOTAL_WEIGHT_KG": st.column_config.NumberColumn("Trọng Lượng (kg)", format="%.2f"),
-            "TYPE":            st.column_config.TextColumn("Loại Đơn"),
+            "SHIPPING_FEE":    st.column_config.NumberColumn("Phí Ship (VNĐ)", format="%,.0f"),
         },
         key="orders_solving_shift_editor"
     )
 
-    # Đồng bộ ngược thay đổi Mẻ hoặc Ca giao hàng vào Session State gốc
     need_rerun = False
     if not edited_df["SHIFT"].equals(view_df["SHIFT"]):
         st.session_state["ord_final_df"].loc[edited_df.index, "SHIFT"] = edited_df["SHIFT"]
@@ -332,14 +368,11 @@ def render_orders_solving_tab():
     if need_rerun:
         st.rerun()
 
-    # ========================================================================
-    # 4. KPI TỔNG QUAN & BIỂU ĐỒ PHÂN BỔ
-    # ========================================================================
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("Tổng Số Đơn (Đang lọc)", f"{len(edited_df):,} đơn")
-    k2.metric("Tổng Sản Phẩm / Kiện", f"{edited_df['QUANTITY'].sum():,} units")
-    k3.metric("Tổng Thể Tích", f"{edited_df['TOTAL_VOLUME_M3'].sum():,.2f} m³")
-    k4.metric("Tổng Trọng Lượng", f"{edited_df['TOTAL_WEIGHT_KG'].sum():,.1f} kg")
+    k2.metric("Tổng Thể Tích", f"{edited_df['TOTAL_VOLUME_M3'].sum():,.2f} m³")
+    k3.metric("Tổng Trọng Lượng", f"{edited_df['TOTAL_WEIGHT_KG'].sum():,.1f} kg")
+    k4.metric("Doanh Thu Phí Ship", f"{edited_df['SHIPPING_FEE'].sum():,.0f} đ")
 
     st.divider()
     st.markdown("### 📊 3. Phân Bổ Theo Đơn Vị: SỐ LƯỢNG ĐƠN HÀNG")
