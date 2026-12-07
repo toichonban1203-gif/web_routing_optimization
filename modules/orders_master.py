@@ -45,7 +45,6 @@ ORDER_FIELDS_DIRECT = {
     "COD_AMOUNT":      ["tiền thu hộ", "cod", "tiền thu hộ cod", "cod amount", "thu hộ"]
 }
 
-# Chỉ còn 2 ca: Ca Sáng & Ca Chiều
 SHIFT_OPTIONS = ["Ca Sáng", "Ca Chiều"]
 
 CATEGORY_DEFAULT_KG = {
@@ -79,8 +78,8 @@ def _parse_inbound_hhmm(val) -> str:
             return f"{parts[0][-2:]}:{parts[1][:2]}"
     return ""
 
-def _infer_shift(shift_raw: str, note_raw: str, inbound_hhmm: str) -> str:
-    """Chỉ phân loại về 2 ca: Ca Sáng (06:00 - 11:00) và Ca Chiều (13:00 - 18:00)."""
+def _infer_shift_initial(shift_raw: str, note_raw: str) -> str:
+    """Ưu tiên nhận diện Ca giao từ cột Ca hoặc Ghi chú giao hàng của khách (nếu trống sẽ được cân đối cả ngày ở Tab 2)."""
     s = str(shift_raw or "").lower()
     note = str(note_raw or "").lower()
 
@@ -89,19 +88,12 @@ def _infer_shift(shift_raw: str, note_raw: str, inbound_hhmm: str) -> str:
     if any(k in s for k in ["sáng", "am"]):
         return "Ca Sáng"
 
-    if any(k in note for k in ["buổi chiều", "chiều", "sau 18h", "sau 17h", "tối"]):
+    if any(k in note for k in ["buổi chiều", "chiều", "sau 18h", "sau 17h", "sau 12h", "tối"]):
         return "Ca Chiều"
     if any(k in note for k in ["buổi sáng", "sáng", "hành chính"]):
         return "Ca Sáng"
 
-    if inbound_hhmm and ":" in inbound_hhmm:
-        try:
-            hh = int(inbound_hhmm.split(":")[0])
-            if hh >= 11:
-                return "Ca Chiều"
-        except Exception:
-            pass
-    return "Ca Sáng"
+    return ""  # Để trống nếu khách không ghi chú giờ giao -> Tab 2 tự cân đối Ca Sáng / Ca Chiều
 
 def _deep_clean_address(addr: str) -> str:
     s = str(addr or "").strip()
@@ -146,7 +138,7 @@ def _is_row_clean(row: pd.Series, do_geocode: bool) -> tuple[bool, str]:
 def _process_record(rec: dict, product_lookup: dict, use_product_master: bool, density_kg_per_m3: float) -> dict:
     inbound_hhmm = _parse_inbound_hhmm(rec.get("INBOUND_TIME"))
     note_str = str(rec.get("DELIVERY_NOTE") or "").strip()
-    shift = _infer_shift(rec.get("SHIFT"), note_str, inbound_hhmm)
+    shift = _infer_shift_initial(rec.get("SHIFT"), note_str)
 
     cust_name = str(rec.get("CUSTOMER_NAME") or "").strip() or "Khách lẻ"
     cust_type = "B2B" if "CÔNG TY" in cust_name.upper() else "B2C"
@@ -232,7 +224,7 @@ def render_orders_input_section():
     else:
         c_info, c_dens = st.columns([2.2, 1])
         c_info.info(
-            "📦 **Chế độ Bưu cục / 3PL (Quét trực tiếp file đơn hàng):** Tự nhận diện `Mã vận đơn`, `Thời gian nhập kho`, `Ghi chú`, `Khối lượng (kg)`, `Phí vận chuyển` & `Tiền thu hộ COD` (Tự chia **Ca Sáng** / **Ca Chiều**)."
+            "📦 **Chế độ Bưu cục / 3PL:** Quét trực tiếp `Mã vận đơn`, `Thời gian nhập kho` (buổi sáng), `Ghi chú giao hàng`, `Khối lượng (kg)`, `Phí vận chuyển` & `Tiền thu hộ COD`."
         )
         density_kg_per_m3 = c_dens.number_input(
             "⚖️ Tỷ trọng quy đổi nếu thiếu cột Thể tích (kg/m³):",
@@ -246,8 +238,8 @@ def render_orders_input_section():
         seed_df = pd.DataFrame({
             "ORDER_ID":      ["ORD_001", "ORD_002", "ORD_003"],
             "ORDER_DATE":    [today] * 3,
-            "INBOUND_TIME":  ["07:15", "07:20", "13:05"],
-            "SHIFT":         ["Ca Sáng", "Ca Sáng", "Ca Chiều"],
+            "INBOUND_TIME":  ["07:15", "07:20", "08:05"],
+            "SHIFT":         ["Ca Sáng", "", "Ca Chiều"],
             "CUSTOMER_ID":   ["0912345678", "0987654321", "0901122334"],
             "CUSTOMER_NAME": ["Công ty A", "Nguyễn Văn B", "Trần Văn C"],
             "LOCATION":      ["Số 1 Tràng Tiền, Hà Nội", "123 Cầu Giấy, Hà Nội", "Thành phố Bắc Ninh, Bắc Ninh"],
@@ -257,7 +249,7 @@ def render_orders_input_section():
             "COD_AMOUNT":    [0, 450000, 0]
         })
         col_cfg = {
-            "SHIFT":        st.column_config.SelectboxColumn("Ca giao hàng", options=SHIFT_OPTIONS, required=True),
+            "SHIFT":        st.column_config.SelectboxColumn("Ca giao (trống = tự chia)", options=["", *SHIFT_OPTIONS]),
             "QUANTITY":     st.column_config.NumberColumn("Số lượng (Units)", min_value=1, step=1),
             "SHIPPING_FEE": st.column_config.NumberColumn("Phí vận chuyển (VNĐ)", min_value=0, step=1000),
             "COD_AMOUNT":   st.column_config.NumberColumn("Tiền thu hộ COD (VNĐ)", min_value=0, step=1000)
@@ -267,9 +259,9 @@ def render_orders_input_section():
     else:
         seed_df = pd.DataFrame({
             "ORDER_ID":        ["SN7901496591", "SN3831853966", "SN9749850215"],
-            "INBOUND_TIME":    ["07:23", "07:23", "13:15"],
-            "SHIFT":           ["Ca Sáng", "Ca Sáng", "Ca Chiều"],
-            "DELIVERY_NOTE":   ["Giao giờ hành chính", "", "Giao buổi chiều"],
+            "INBOUND_TIME":    ["07:23", "07:23", "07:25"],
+            "SHIFT":           ["Ca Sáng", "", "Ca Chiều"],
+            "DELIVERY_NOTE":   ["Giao giờ hành chính", "", "Giao sau 18h"],
             "CUSTOMER_ID":     ["0597230924", "0937648459", "084337299132"],
             "CUSTOMER_NAME":   ["Phạm Bích Nhung", "Mai Diệu Nga", "Vũ Văn Đức"],
             "LOCATION":        [
@@ -285,7 +277,7 @@ def render_orders_input_section():
             "COD_AMOUNT":      [387000, 0, 283000]
         })
         col_cfg = {
-            "SHIFT":           st.column_config.SelectboxColumn("Ca giao hàng", options=SHIFT_OPTIONS, required=True),
+            "SHIFT":           st.column_config.SelectboxColumn("Ca giao (trống = tự chia)", options=["", *SHIFT_OPTIONS]),
             "QUANTITY":        st.column_config.NumberColumn("Số kiện / SL", min_value=1, step=1),
             "TOTAL_WEIGHT_KG": st.column_config.NumberColumn("Khối lượng (kg)*", min_value=0.0, step=0.1, required=True),
             "TOTAL_VOLUME_M3": st.column_config.NumberColumn("Thể tích (m³)", min_value=0.0, step=0.001),
