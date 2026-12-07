@@ -1,14 +1,146 @@
+# -*- coding: utf-8 -*-
 import requests
+import pandas as pd
 import plotly.graph_objects as go
+import streamlit as st
 
 ROUTE_PALETTE = [
     "#1E62D0", "#D93025", "#188038", "#E37400", "#8E24AA",
     "#00838F", "#C2185B", "#558B2F", "#3949AB", "#6D4C41"
 ]
 
+def _hhmm_to_min(t_str: str) -> float:
+    try:
+        parts = str(t_str or "").strip().split(":")
+        return int(parts[0]) * 60.0 + int(parts[1])
+    except Exception:
+        return 360.0
+
+def _min_to_hhmm(mins: float) -> str:
+    m = int(round(mins))
+    return f"{(m // 60) % 24:02d}:{m % 60:02d}"
+
+# ============================================================================
+# 🕒 1. DÒNG THỜI GIAN ĐIỀU PHỐI (TIMELINE GANTT)
+# ============================================================================
+def render_dispatch_timeline(routes: list, stops: list, key_suffix: str = "default"):
+    if not routes:
+        return
+
+    st.markdown("#### 🕒 Dòng Thời Gian Điều Phối Phương Tiện (Dispatch Timeline)")
+    routes_df = pd.DataFrame(routes)
+    stops_df = pd.DataFrame(stops) if stops else pd.DataFrame()
+
+    veh_list = sorted(routes_df["Mã Xe"].unique().tolist())
+    all_starts = [_hhmm_to_min(x) for x in routes_df["Giờ Xuất Phát"]]
+    all_ends = [_hhmm_to_min(x) for x in routes_df["Giờ Về Kho"]]
+    min_t = max(0.0, min(all_starts) - 15.0)
+    max_t = max(min_t + 60.0, max(all_ends) + 15.0)
+
+    fig = go.Figure()
+
+    for v_idx, veh_id in enumerate(veh_list):
+        v_routes = routes_df[routes_df["Mã Xe"] == veh_id].copy()
+        v_routes["_start_m"] = v_routes["Giờ Xuất Phát"].apply(_hhmm_to_min)
+        v_routes = v_routes.sort_values("_start_m")
+
+        for t_idx, (_, r_row) in enumerate(v_routes.iterrows()):
+            color = ROUTE_PALETTE[(v_idx + t_idx) % len(ROUTE_PALETTE)]
+            st_m = _hhmm_to_min(r_row["Giờ Xuất Phát"])
+            en_m = max(st_m + 5.0, _hhmm_to_min(r_row["Giờ Về Kho"]))
+
+            # Thanh nối hành trình của xe từ lúc xuất kho đến lúc về kho
+            fig.add_trace(go.Scatter(
+                x=[st_m, en_m],
+                y=[veh_id, veh_id],
+                mode="lines",
+                line=dict(color=color, width=5),
+                showlegend=False,
+                hoverinfo="text",
+                hovertext=(
+                    f"<b>🚚 {veh_id} ({r_row.get('Loại Xe', '')})</b><br>"
+                    f"• {r_row.get('Mẻ Nhập Kho', '')} - {r_row.get('Cụm Địa Lý', '')}<br>"
+                    f"• Thời gian: {r_row['Giờ Xuất Phát']} ➔ {r_row['Giờ Về Kho']}<br>"
+                    f"• Lợi nhuận: {r_row.get('Lợi Nhuận Tuyến (VNĐ)', 0):,.0f} đ"
+                )
+            ))
+
+            # Biểu tượng Kho đầu & cuối chuyến
+            fig.add_trace(go.Scatter(
+                x=[st_m, en_m],
+                y=[veh_id, veh_id],
+                mode="markers+text",
+                marker=dict(symbol="square", size=14, color="#FFFFFF", line=dict(color="#374151", width=1.5)),
+                text=["🏭", "🏭"],
+                textposition="middle center",
+                showlegend=False,
+                hoverinfo="text",
+                hovertext=f"🏭 Kho: {r_row.get('Kho Xuất Phát', '')} ({r_row['Giờ Xuất Phát']} / {r_row['Giờ Về Kho']})"
+            ))
+
+            # Các điểm giao hàng nằm giữa chuyến
+            if not stops_df.empty:
+                trip_stops = stops_df[
+                    (stops_df["Mã Xe"] == veh_id) &
+                    (stops_df["Mẻ Nhập Kho"] == r_row.get("Mẻ Nhập Kho", "")) &
+                    (stops_df["Cụm Địa Lý"] == r_row.get("Cụm Địa Lý", ""))
+                ].sort_values("Thứ Tự")
+
+                if not trip_stops.empty:
+                    stop_xs = [(_hhmm_to_min(s["Giờ Đến"]) + _hhmm_to_min(s["Giờ Rời"])) / 2.0 for _, s in trip_stops.iterrows()]
+                    stop_nums = [str(int(s["Thứ Tự"])) for _, s in trip_stops.iterrows()]
+                    stop_hovers = [
+                        (
+                            f"<b>📦 Điểm #{int(s['Thứ Tự'])} — {s['Mã Đơn']}</b><br>"
+                            f"• Khách: {s['Khách Hàng']}<br>"
+                            f"• Giờ giao: {s['Giờ Đến']} ➔ {s['Giờ Rời']}<br>"
+                            f"• Phí ship: {s.get('Phí Ship (VNĐ)', 0):,.0f} đ | COD: {s.get('Tiền COD (VNĐ)', 0):,.0f} đ"
+                        )
+                        for _, s in trip_stops.iterrows()
+                    ]
+
+                    fig.add_trace(go.Scatter(
+                        x=stop_xs,
+                        y=[veh_id] * len(stop_xs),
+                        mode="markers+text",
+                        marker=dict(symbol="square", size=16, color="#FFFFFF", line=dict(color=color, width=1.8)),
+                        text=stop_nums,
+                        textfont=dict(size=9, color="#111827"),
+                        textposition="middle center",
+                        showlegend=False,
+                        hoverinfo="text",
+                        hovertext=stop_hovers
+                    ))
+
+    tick_vals = list(range(int(min_t // 30) * 30, int(max_t) + 31, 30))
+    tick_text = [_min_to_hhmm(v) for v in tick_vals]
+
+    fig.update_layout(
+        xaxis=dict(
+            tickmode="array",
+            tickvals=tick_vals,
+            ticktext=tick_text,
+            side="top",
+            gridcolor="#E5E7EB",
+            range=[min_t, max_t]
+        ),
+        yaxis=dict(
+            autorange="reversed",
+            gridcolor="#F3F4F6"
+        ),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        margin=dict(l=10, r=10, t=40, b=10),
+        height=max(260, len(veh_list) * 65 + 70)
+    )
+
+    st.plotly_chart(fig, use_container_width=True, key=f"timeline_chart_{key_suffix}")
+
+# ============================================================================
+# 🗺️ 2. BẢN ĐỒ LỘ TRÌNH TRỰC QUAN & TÀI CHÍNH TUYẾN
+# ============================================================================
 @st.cache_data(ttl=1800, max_entries=30, show_spinner=False)
 def _fetch_osrm_road_geometry(waypoints: tuple[tuple[float, float], ...]) -> list[tuple[float, float]]:
-    """Lấy tọa độ đường bộ thực tế từ OSRM Route API để vẽ đường bám sát phố phường."""
     if len(waypoints) < 2:
         return list(waypoints)
     coords_str = ";".join(f"{lng:.6f},{lat:.6f}" for lat, lng in waypoints)
@@ -25,7 +157,6 @@ def _fetch_osrm_road_geometry(waypoints: tuple[tuple[float, float], ...]) -> lis
     return list(waypoints)
 
 def render_routing_map(routes: list, stops: list, key_suffix: str = "default"):
-    """Vẽ bản đồ lộ trình trực quan kèm đầy đủ chỉ số Doanh thu, Chi phí, Lợi nhuận, COD & Thứ tự giao."""
     if not routes or not stops:
         return
 
@@ -38,20 +169,9 @@ def render_routing_map(routes: list, stops: list, key_suffix: str = "default"):
         st.info("ℹ️ Chưa có tọa độ LAT/LNG để vẽ bản đồ lộ trình.")
         return
 
-    # Tạo nhãn định danh duy nhất cho từng chuyến xuất bến
-    routes_df["TRIP_LABEL"] = routes_df.apply(
-        lambda r: f"{r['Mã Xe']} ({r.get('Loại Xe', '')}) | {r.get('Mẻ Nhập Kho', '')} - {r.get('Cụm Địa Lý', '')} [{r.get('Giờ Xuất Phát', '')}➔{r.get('Giờ Về Kho', '')}]",
-        axis=1
-    )
-    stops_df["TRIP_LABEL"] = stops_df.apply(
-        lambda s: f"{s['Mã Xe']} ({s.get('Loại Xe', '')}) | {s.get('Mẻ Nhập Kho', '')} - {s.get('Cụm Địa Lý', '')}",
-        axis=1
-    )
-
     m_col1, m_col2, m_col3 = st.columns([2.2, 1.3, 1.2])
     veh_options = ["Tất cả các xe"] + sorted(routes_df["Mã Xe"].unique().tolist())
     sel_veh = m_col1.selectbox("🚚 Chọn xe hiển thị trên bản đồ:", veh_options, key=f"map_veh_{key_suffix}")
-
     use_road_shape = m_col2.checkbox("🛣️ Bám sát đường bộ (OSRM)", value=True, key=f"map_road_{key_suffix}")
     show_stop_labels = m_col3.checkbox("🔢 Hiện số thứ tự & Phí/COD", value=True, key=f"map_lbl_{key_suffix}")
 
@@ -65,7 +185,6 @@ def render_routing_map(routes: list, stops: list, key_suffix: str = "default"):
     if f_routes.empty or f_stops.empty:
         return
 
-    # 4 thẻ KPI tài chính ngay phía trên bản đồ cho phạm vi xe đang xem
     m_rev = f_routes["Doanh Thu Phí Ship (VNĐ)"].sum()
     m_fc = f_routes["Chi Phí Cố Định (VNĐ)"].sum()
     m_vc = f_routes["Chi Phí Biến Đổi (VNĐ)"].sum()
@@ -83,7 +202,6 @@ def render_routing_map(routes: list, stops: list, key_suffix: str = "default"):
 
     fig = go.Figure()
 
-    # 1. Vẽ các điểm Kho xuất phát
     wh_unique = f_routes[["Kho Xuất Phát", "Kho LAT", "Kho LNG"]].dropna().drop_duplicates()
     if not wh_unique.empty:
         fig.add_trace(go.Scattermapbox(
@@ -97,7 +215,6 @@ def render_routing_map(routes: list, stops: list, key_suffix: str = "default"):
             hovertemplate="<b>🏭 KHO: %{text}</b><br>Tọa độ: %{lat:.5f}, %{lon:.5f}<extra></extra>"
         ))
 
-    # 2. Vẽ từng chuyến xuất bến (Đường nối + Marker điểm giao kèm đầy đủ thông tin)
     for idx, r_row in f_routes.reset_index(drop=True).iterrows():
         color = ROUTE_PALETTE[idx % len(ROUTE_PALETTE)]
         veh_id = r_row["Mã Xe"]
@@ -127,7 +244,6 @@ def render_routing_map(routes: list, stops: list, key_suffix: str = "default"):
             f"| LN: {r_row['Lợi Nhuận Tuyến (VNĐ)']:,.0f}đ"
         )
 
-        # Vẽ tuyến đường
         fig.add_trace(go.Scattermapbox(
             lat=[p[0] for p in path_pts],
             lon=[p[1] for p in path_pts],
@@ -147,61 +263,4 @@ def render_routing_map(routes: list, stops: list, key_suffix: str = "default"):
             )
         ))
 
-        # Vẽ các điểm giao trên tuyến đó kèm nhãn & hover chi tiết
         marker_texts = [
-            f"#{int(s['Thứ Tự'])} ({s['Phí Ship (VNĐ)']/1000:.0f}k)" if show_stop_labels else f"#{int(s['Thứ Tự'])}"
-            for _, s in trip_stops.iterrows()
-        ]
-        hover_texts = [
-            (
-                f"<b>📦 Điểm #{int(s['Thứ Tự'])} — {s['Mã Đơn']}</b><br>"
-                f"• Xe: <b>{veh_id}</b> | {batch_id} - {cluster_id}<br>"
-                f"• Khách hàng: {s['Khách Hàng']}<br>"
-                f"• Địa chỉ: {s['Địa Chỉ']}<br>"
-                f"• Giờ dự kiến: <b>{s['Giờ Đến']} ➔ {s['Giờ Rời']}</b><br>"
-                f"• Tải trọng: {s['Tải Trọng (kg)']} kg | {s['Thể Tích (m³)']} m³<br>"
-                f"• Phí Ship thu: <b>{s['Phí Ship (VNĐ)']:,.0f} đ</b><br>"
-                f"• Tiền COD thu hộ: <b>{s['Tiền COD (VNĐ)']:,.0f} đ</b>"
-            )
-            for _, s in trip_stops.iterrows()
-        ]
-
-        fig.add_trace(go.Scattermapbox(
-            lat=trip_stops["LAT"],
-            lon=trip_stops["LNG"],
-            mode="markers+text",
-            marker=dict(size=11, color=color),
-            text=marker_texts,
-            textfont=dict(size=10, color="#111827"),
-            textposition="top right",
-            name=f"Điểm dừng ({veh_id})",
-            legendgroup=f"grp_{idx}",
-            showlegend=False,
-            hoverinfo="text",
-            hovertext=hover_texts
-        ))
-
-    center_lat = float(f_stops["LAT"].mean())
-    center_lng = float(f_stops["LNG"].mean())
-
-    fig.update_layout(
-        mapbox=dict(
-            style="carto-positron",
-            center=dict(lat=center_lat, lon=center_lng),
-            zoom=11.5
-        ),
-        margin=dict(l=0, r=0, t=10, b=0),
-        height=560,
-        legend=dict(
-            orientation="v",
-            yanchor="top",
-            y=0.99,
-            xanchor="left",
-            x=0.01,
-            bgcolor="rgba(255, 255, 255, 0.92)",
-            bordercolor="#E5E7EB",
-            borderwidth=1
-        )
-    )
-
-    st.plotly_chart(fig, use_container_width=True, key=f"plotly_map_{key_suffix}")
