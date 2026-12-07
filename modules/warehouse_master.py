@@ -1,75 +1,17 @@
 # -*- coding: utf-8 -*-
-import re
-import time
 import pandas as pd
 import streamlit as st
-from geopy.geocoders import ArcGIS
 from modules.utils_master import (
-    validate_id_and_rules, render_data_source_ui, free_memory,
-    render_semantic_mapping, extract_mapped_records, render_export_excel_button
+    clean_address, geocode_address, validate_id_and_rules,
+    render_data_source_ui, free_memory, render_semantic_mapping,
+    extract_mapped_records, render_export_excel_button
 )
 
-VIETNAM_BOUNDS = (8.0, 24.5, 102.0, 110.0)
 WAREHOUSE_FIELDS = {
     "ID_WAREHOUSE": ["mã kho", "warehouse id", "warehouse code", "warehouse", "kho", "id kho", "id_warehouse"],
     "NAME":         ["tên kho", "warehouse name", "name", "tên chi nhánh", "depot name", "wh name"],
     "LOCATION":     ["địa chỉ", "địa điểm", "address", "location", "vị trí", "địa chỉ kho"]
 }
-ADDRESS_ABBR = [
-    (r"\bTP\.?\b", "Thành phố"), (r"\bQ\.?\b", "Quận"), (r"\bH\.?\b", "Huyện"),
-    (r"\bTX\.?\b", "Thị xã"), (r"\bTT\.?\b", "Thị trấn"), (r"\bP\.?\b", "Phường"),
-    (r"\bX\.?\b", "Xã"), (r"\bĐg\.?\b", "Đường"),
-]
-
-_CTRL_CHARS_RE = re.compile(r"[\r\n\t\u00A0\u2000-\u200B\u202F\u3000]")
-_SEPARATOR_RE = re.compile(r"\s*[|;→–—]\s*|\s+-\s+")
-_INVALID_CHARS_RE = re.compile(r"[^0-9A-Za-zÀ-ỹĐđ\s,./'-]")
-_MULTI_SPACE_RE = re.compile(r"\s+")
-_VN_COUNTRY_RE = re.compile(r"\b(Việt Nam|Vietnam)\b", re.I)
-ADDRESS_ABBR = [(re.compile(p, re.IGNORECASE), repl) for p, repl in ADDRESS_ABBR]  # compile 1 lần
-
-def clean_address(address: str) -> str:
-    if pd.isna(address) or not str(address).strip():
-        return ""
-    text = _CTRL_CHARS_RE.sub(" ", str(address))
-    text = _SEPARATOR_RE.sub(", ", text)
-    text = _INVALID_CHARS_RE.sub(" ", text)
-    for pattern, repl in ADDRESS_ABBR:
-        text = pattern.sub(repl, text)
-    text = _MULTI_SPACE_RE.sub(" ", text).strip(" ,.")
-    if text and not _VN_COUNTRY_RE.search(text):
-        text += ", Việt Nam"
-    return text
-
-@st.cache_resource(show_spinner=False)
-def get_geocoder():
-    try:
-        return ArcGIS(user_agent="smart-logistics-warehouse/1.0", timeout=10)
-    except Exception:
-        return None
-
-def geocode_address(address: str, retries: int = 2) -> dict:
-    cleaned = clean_address(address)
-    if not cleaned:
-        return {"ok": False, "lat": None, "lng": None, "status": "❌ Địa chỉ trống"}
-    geocoder = get_geocoder()
-    if not geocoder:
-        return {"ok": False, "lat": None, "lng": None, "status": "❌ Không kết nối được ArcGIS"}
-
-    for attempt in range(retries):
-        try:
-            loc = geocoder.geocode(cleaned, timeout=10)
-            if not loc:
-                return {"ok": False, "lat": None, "lng": None, "status": "⚠️ Không tìm thấy vị trí"}
-            lat, lng = float(loc.latitude), float(loc.longitude)
-            in_vn = (VIETNAM_BOUNDS[0] <= lat <= VIETNAM_BOUNDS[1]) and (VIETNAM_BOUNDS[2] <= lng <= VIETNAM_BOUNDS[3])
-            if not in_vn:
-                return {"ok": False, "lat": lat, "lng": lng, "status": "⚠️ Tọa độ nằm ngoài VN"}
-            return {"ok": True, "lat": lat, "lng": lng, "status": "✅ Geocode thành công"}
-        except Exception:
-            if attempt < retries - 1:
-                time.sleep(1)
-    return {"ok": False, "lat": None, "lng": None, "status": "❌ Lỗi kết nối Geocoding"}
 
 def _validate_rules(row) -> list[str]:
     errs = []
@@ -112,11 +54,11 @@ def render_warehouse_input_section():
                     lat, lng, geo_status = res["lat"], res["lng"], res["status"]
 
                 processed_rows.append({
-                    "ID_WAREHOUSE": str(rec.get("ID_WAREHOUSE") or "").strip(),
-                    "NAME":         str(rec.get("NAME") or "").strip() or "Kho hàng",
-                    "LOCATION":     cleaned_loc,
-                    "LAT":          lat,
-                    "LNG":          lng,
+                    "ID_WAREHOUSE":       str(rec.get("ID_WAREHOUSE") or "").strip(),
+                    "NAME":               str(rec.get("NAME") or "").strip() or "Kho hàng",
+                    "LOCATION":           cleaned_loc,
+                    "LAT":                lat,
+                    "LNG":                lng,
                     "TRẠNG_THÁI_GEOCODE": geo_status
                 })
                 progress.progress((idx + 1) / len(records))
@@ -124,7 +66,7 @@ def render_warehouse_input_section():
             status_txt.empty()
             progress.empty()
             st.session_state["wh_final_df"] = validate_id_and_rules(pd.DataFrame(processed_rows), "ID_WAREHOUSE", _validate_rules)
-            del records, processed_rows  # Giải phóng bản ghi trung gian
+            del records, processed_rows
             free_memory()
 
     if "wh_final_df" in st.session_state:
@@ -135,7 +77,7 @@ def render_warehouse_input_section():
             column_order=["ID_WAREHOUSE", "NAME", "LOCATION", "LAT", "LNG", "TRẠNG_THÁI_GEOCODE", "KIỂM_TRA"],
             key="wh_final_editor"
         )
-        map_df = edited_df[["LAT", "LNG"]].dropna().rename(columns={"LAT": "lat", "LNG": "lon"})  # chỉ giữ 2 cột tọa độ
+        map_df = edited_df[["LAT", "LNG"]].dropna().rename(columns={"LAT": "lat", "LNG": "lon"})
         if not map_df.empty:
             st.markdown("##### 🗺️ Bản đồ vị trí các kho:")
             st.map(map_df)
