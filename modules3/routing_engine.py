@@ -12,22 +12,12 @@ from modules.utils_master import parse_num, free_memory, to_float_series
 from modules3.routing_timeline import render_dispatch_timeline
 
 OSRM_TABLE_URL = "http://router.project-osrm.org/table/v1/driving"
-MAX_NODES_LIMIT = 150  # Giới hạn an toàn cho 1 lần gọi OSRM Table / 1 cụm OR-Tools
-
-SHIFT_PRIORITY = {
-    "Ca Sáng (06:00 - 12:00)": 1,
-    "Ca Sáng": 1,
-    "Ca Chiều (13:00 - 17:30)": 2,
-    "Ca Chiều": 2,
-    "Ca Đêm (18:00 - 22:00)": 3,
-    "Ca Đêm": 3,
-}
+MAX_NODES_LIMIT = 150
 
 # ============================================================================
 # 🛡️ 1. VALIDATION & LÀM SẠCH ĐẦU VÀO
 # ============================================================================
 def _sanitize_geo_df(df: pd.DataFrame, id_col: str, keep_cols: list) -> pd.DataFrame:
-    """Lọc tọa độ hợp lệ (trong lãnh thổ VN) và loại bỏ dòng lỗi/rỗng."""
     clean = df.reindex(columns=keep_cols)
     clean["LAT"] = pd.to_numeric(clean.get("LAT"), errors="coerce")
     clean["LNG"] = pd.to_numeric(clean.get("LNG"), errors="coerce")
@@ -37,7 +27,6 @@ def _sanitize_geo_df(df: pd.DataFrame, id_col: str, keep_cols: list) -> pd.DataF
     return clean[clean[id_col] != ""].drop_duplicates(subset=[id_col]).reset_index(drop=True)
 
 def _match_node_traffic_factor(location_str: str, ward_factors: list) -> float:
-    """Ánh xạ hệ số tắc đường K_i của điểm i."""
     if not ward_factors or not location_str:
         return 1.0
     loc_low = str(location_str).lower()
@@ -47,20 +36,20 @@ def _match_node_traffic_factor(location_str: str, ward_factors: list) -> float:
     return round(sum(v for _, v in ward_factors) / len(ward_factors), 2)
 
 def _get_shift_order(shift_name: str) -> int:
-    s = str(shift_name or "").strip()
-    if s in SHIFT_PRIORITY:
-        return SHIFT_PRIORITY[s]
-    s_low = s.lower()
-    if "sáng" in s_low:
-        return 1
-    if "chiều" in s_low:
+    s_low = str(shift_name or "").lower()
+    if "chiều" in s_low or "pm" in s_low:
         return 2
-    if "đêm" in s_low or "tối" in s_low:
-        return 3
-    return 99
+    return 1
 
-def _get_batch_start_minutes(batch_id: str, batch_window: str = "") -> int:
-    """Lấy thời gian bắt đầu nhập kho (phút tính từ 00:00) để sắp xếp mẻ nào chạy trước."""
+def _get_shift_default_start_min(shift_name: str) -> int:
+    """Lấy mốc giờ bắt đầu ca từ Tab 2 (mặc định Ca Sáng 06:00 = 360p, Ca Chiều 13:00 = 780p)."""
+    shift_windows = st.session_state.get("shift_windows", {})
+    if shift_name in shift_windows:
+        return int(shift_windows[shift_name][0])
+    s_low = str(shift_name or "").lower()
+    return 780 if ("chiều" in s_low or "pm" in s_low) else 360
+
+def _get_batch_start_minutes(batch_id: str, batch_window: str = "", shift_name: str = "") -> int:
     sched_df = st.session_state.get("solving_batch_schedule_df")
     if sched_df is not None and not sched_df.empty and "BATCH_ID" in sched_df.columns:
         matched = sched_df[sched_df["BATCH_ID"] == batch_id]
@@ -76,8 +65,7 @@ def _get_batch_start_minutes(batch_id: str, batch_window: str = "") -> int:
         except Exception:
             pass
 
-    digits = "".join(ch for ch in str(batch_id) if ch.isdigit())
-    return int(digits) * 60 if digits else 420
+    return _get_shift_default_start_min(shift_name)
 
 def _fmt_minutes(total_mins: float) -> str:
     m_int = int(round(total_mins))
@@ -86,7 +74,7 @@ def _fmt_minutes(total_mins: float) -> str:
     return f"{hh:02d}:{mm:02d}"
 
 # ============================================================================
-# 🧭 2. THUẬT TOÁN PHÂN CỤM K-MEANS & K-MEDOIDS (THUẦN NUMPY)
+# 🧭 2. THUẬT TOÁN PHÂN CỤM K-MEANS & K-MEDOIDS
 # ============================================================================
 def _cluster_orders(
     df_sub: pd.DataFrame,
@@ -95,7 +83,6 @@ def _cluster_orders(
     ord_dist_mat: np.ndarray = None,
     seed: int = 42
 ) -> np.ndarray:
-    """Phân cụm các đơn hàng trong 1 mẻ thành n_clusters cụm địa lý."""
     n = len(df_sub)
     k = max(1, min(int(n_clusters), n))
     if k == 1 or n <= 1:
@@ -157,11 +144,10 @@ def _cluster_orders(
     return labels
 
 # ============================================================================
-# ⚡ 3. OSRM & OR-TOOLS SOLVER ENGINE
+# ⚡ 3. OSRM & OR-TOOLS SOLVER ENGINE (CÓ NỐI ĐUÔI LỊCH RẢNH CỦA TỪNG XE)
 # ============================================================================
 @st.cache_data(ttl=1800, max_entries=5, show_spinner=False)
 def fetch_osrm_matrix_cached(coords_tuple: tuple[tuple[float, float], ...], chunk_size: int = 45) -> np.ndarray:
-    """Gọi OSRM Table API có cache RAM, tự động chia lô và bắt lỗi mạng an toàn."""
     n = len(coords_tuple)
     dist_km = np.zeros((n, n), dtype=np.float64)
     coords_str_list = [f"{lng:.6f},{lat:.6f}" for lat, lng in coords_tuple]
@@ -198,9 +184,14 @@ def fetch_osrm_matrix_cached(coords_tuple: tuple[tuple[float, float], ...], chun
 
 def _solve_vrp(
     wh_records, ord_records, veh_records, raw_dist_km, adj_dist_km, time_limit_sec,
-    context_meta: dict
+    context_meta: dict,
+    veh_free_min_map: dict
 ) -> dict:
-    """Giải OR-Tools VRP cho 1 cụm đơn hàng và tính lịch trình thời gian thực tế."""
+    """
+    Giải OR-Tools VRP cho 1 cụm đơn hàng.
+    Cập nhật trực tiếp `veh_free_min_map[veh_id]` = giờ xe quay về kho + 10 phút nạp hàng
+    để chuyến sau của cùng xe đó xếp nối đuôi nhau trên Timeline, không bao giờ đè giờ!
+    """
     num_wh, num_ord, num_veh = len(wh_records), len(ord_records), len(veh_records)
     total_nodes = num_wh + num_ord
 
@@ -226,19 +217,19 @@ def _solve_vrp(
         routing.SetArcCostEvaluatorOfVehicle(cost_cb_by_var[vc], v_idx)
         routing.SetFixedCostOfVehicle(fc, v_idx)
 
-    # Ràng buộc Trọng tải (gram)
+    # Trọng tải (gram)
     demands_w = [0] * num_wh + [max(0, int(round(float(o["TOTAL_WEIGHT_KG"]) * 1000))) for o in ord_records]
     cap_w = [max(1, int(round(float(v["MAX_WEIGHT_KG"]) * 1000))) for v in veh_records]
     w_cb = routing.RegisterUnaryTransitCallback(lambda idx: demands_w[manager.IndexToNode(idx)])
     routing.AddDimensionWithVehicleCapacity(w_cb, 0, cap_w, True, "WeightCap")
 
-    # Ràng buộc Thể tích (x10000)
+    # Thể tích (x10000)
     demands_v = [0] * num_wh + [max(0, int(round(float(o["TOTAL_VOLUME_M3"]) * 10000))) for o in ord_records]
     cap_v = [max(1, int(round(float(v["MAX_VOLUME_M3"]) * 10000))) for v in veh_records]
     v_cb = routing.RegisterUnaryTransitCallback(lambda idx: demands_v[manager.IndexToNode(idx)])
     routing.AddDimensionWithVehicleCapacity(v_cb, 0, cap_v, True, "VolCap")
 
-    # Ràng buộc Quãng đường tối đa (mét)
+    # Quãng đường tối đa (mét)
     dist_m = np.rint(raw_dist_km * 1000).astype(np.int64).tolist()
     dist_cb = routing.RegisterTransitCallback(
         lambda f_i, t_i: dist_m[manager.IndexToNode(f_i)][manager.IndexToNode(t_i)]
@@ -263,7 +254,7 @@ def _solve_vrp(
     batch_lbl = context_meta.get("BATCH", "")
     window_lbl = context_meta.get("BATCH_WINDOW", "")
     cluster_lbl = context_meta.get("CLUSTER", "")
-    depart_base_min = float(context_meta.get("START_MIN", 420.0))
+    batch_start_min = float(context_meta.get("START_MIN", 360.0))
     avg_speed_kmh = max(10.0, float(context_meta.get("SPEED_KMH", 35.0)))
     service_mins = max(2.0, float(context_meta.get("SERVICE_MINS", 15.0)))
 
@@ -273,11 +264,12 @@ def _solve_vrp(
             continue
 
         veh = veh_records[v_idx]
+        veh_id = veh["ID_VEHICLE"]
         wh = wh_records[starts[v_idx]]
-        route_nodes, tot_raw, tot_adj, tot_w, tot_v, step = [], 0.0, 0.0, 0.0, 0.0, 0
+        route_nodes, tot_raw, tot_adj, tot_w, tot_v, tot_rev, tot_cod, step = [], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0
 
-        # Cộng dồn thời gian từ lúc xuất phát kho
-        cur_time_min = depart_base_min
+        # Xe xuất phát tại max(Giờ bắt đầu mẻ, Giờ xe rảnh sau chuyến trước)
+        cur_time_min = max(batch_start_min, float(veh_free_min_map.get(veh_id, batch_start_min)))
         depart_str = _fmt_minutes(cur_time_min)
 
         while not routing.IsEnd(index):
@@ -289,8 +281,6 @@ def _solve_vrp(
             seg_adj = float(adj_dist_km[node, next_node])
             tot_raw += seg_raw
             tot_adj += seg_adj
-
-            # Thời gian chạy trên chặng (dựa trên quãng đường quy đổi tắc đường / vận tốc)
             travel_mins = (seg_adj / avg_speed_kmh) * 60.0
 
             if node < num_wh:
@@ -301,6 +291,8 @@ def _solve_vrp(
                 o = ord_records[o_idx]
                 tot_w += float(o["TOTAL_WEIGHT_KG"])
                 tot_v += float(o["TOTAL_VOLUME_M3"])
+                tot_rev += float(o.get("SHIPPING_FEE", 0.0))
+                tot_cod += float(o.get("COD_AMOUNT", 0.0))
                 route_nodes.append(f"📦 {o['ORDER_ID']}")
                 step += 1
 
@@ -312,7 +304,7 @@ def _solve_vrp(
                     "Mẻ Nhập Kho": batch_lbl,
                     "Khung Giờ Mẻ": window_lbl,
                     "Cụm Địa Lý": cluster_lbl,
-                    "Mã Xe": veh["ID_VEHICLE"],
+                    "Mã Xe": veh_id,
                     "Loại Xe": veh["TRUCK"],
                     "Kho Xuất Phát": wh["ID_WAREHOUSE"],
                     "Thứ Tự": step,
@@ -322,7 +314,9 @@ def _solve_vrp(
                     "Giờ Đến": arr_str,
                     "Giờ Rời": dep_str,
                     "Tải Trọng (kg)": round(float(o["TOTAL_WEIGHT_KG"]), 2),
-                    "Thể Tích (m³)": round(float(o["TOTAL_VOLUME_M3"]), 3)
+                    "Thể Tích (m³)": round(float(o["TOTAL_VOLUME_M3"]), 3),
+                    "Phí Ship (VNĐ)": round(float(o.get("SHIPPING_FEE", 0.0)), 0),
+                    "Tiền COD (VNĐ)": round(float(o.get("COD_AMOUNT", 0.0)), 0),
                 })
                 cur_time_min += service_mins
 
@@ -330,15 +324,19 @@ def _solve_vrp(
             index = next_index
 
         return_str = _fmt_minutes(cur_time_min)
+        # Ghi nhận giờ xe rảnh tiếp theo (+10 phút quay đầu nhận hàng tại kho)
+        veh_free_min_map[veh_id] = cur_time_min + 10.0
+
         route_nodes.append(f"🏭 {wh['ID_WAREHOUSE']}")
         total_cost = float(veh["FIXED_COST"]) + tot_adj * float(veh["VARIABLE_COST"])
+        profit = tot_rev - total_cost
 
         routes_summary.append({
             "Ca Giao": shift_lbl,
             "Mẻ Nhập Kho": batch_lbl,
             "Khung Giờ Mẻ": window_lbl,
             "Cụm Địa Lý": cluster_lbl,
-            "Mã Xe": veh["ID_VEHICLE"],
+            "Mã Xe": veh_id,
             "Loại Xe": veh["TRUCK"],
             "Kho Xuất Phát": wh["NAME"],
             "Giờ Xuất Phát": depart_str,
@@ -351,7 +349,10 @@ def _solve_vrp(
             "Tải Trọng Xe (kg)": f"{tot_w:,.1f} / {float(veh['MAX_WEIGHT_KG']):,.0f}",
             "Tổng Thể Tích (m³)": round(tot_v, 3),
             "Thể Tích Xe (m³)": f"{tot_v:,.2f} / {float(veh['MAX_VOLUME_M3']):,.1f}",
-            "Chi Phí Dự Kiến (VNĐ)": round(total_cost, 0)
+            "Doanh Thu Phí Ship (VNĐ)": round(tot_rev, 0),
+            "Chi Phí Vận Hành (VNĐ)": round(total_cost, 0),
+            "Lợi Nhuận Tuyến (VNĐ)": round(profit, 0),
+            "Tổng Tiền COD (VNĐ)": round(tot_cod, 0),
         })
 
     unassigned = [ord_records[i]["ORDER_ID"] for i in range(num_ord) if i not in assigned_set]
@@ -365,7 +366,6 @@ def _build_hierarchical_excel(
     routes: list,
     stops: list
 ) -> bytes:
-    """Xuất file Excel đa tầng: Tổng hợp Ca -> Tổng hợp Mẻ -> Tổng hợp Cụm -> Tuyến xe -> Điểm giao."""
     with io.BytesIO() as buf:
         with pd.ExcelWriter(buf, engine="openpyxl") as writer:
             pd.DataFrame(shift_summary).to_excel(writer, sheet_name="1_TONG_HOP_THEO_CA", index=False)
@@ -379,10 +379,9 @@ def _build_hierarchical_excel(
 # 🖥️ 4. GIAO DIỆN MODULE 3: HIERARCHICAL ROUTING ENGINE
 # ============================================================================
 def render_routing_engine_tab():
-    st.header("🚛 Module 3: Tối Ưu Định Tuyến Phân Cấp (Ca ➔ Mẻ ➔ Cụm ➔ OR-Tools)")
-    st.caption("⚡ *Kiến trúc 4 tầng: Chạy tuần tự theo Ca (Sáng ➔ Chiều ➔ Đêm) ➔ Mẻ nhập kho (Sớm ➔ Muộn) ➔ Phân cụm K-Means / K-Medoids ➔ Giải OR-Tools & Vẽ Timeline điều phối.*")
+    st.header("🚛 Module 3: Tối Ưu Định Tuyến Phân Cấp (Ca Sáng/Chiều ➔ Mẻ ➔ Cụm ➔ OR-Tools)")
+    st.caption("⚡ *Kiến trúc 4 tầng: Chạy tuần tự Ca Sáng ➔ Ca Chiều ➔ Mẻ nhập kho (Sớm ➔ Muộn) ➔ Phân cụm K-Means / K-Medoids ➔ Giải OR-Tools nối chuyến & Vẽ Timeline.*")
 
-    # 1. Rào chắn kiểm tra dữ liệu đầu vào
     missing = [
         lbl for key, lbl in [("fleet_final_df", "Hạm đội xe"), ("wh_final_df", "Danh sách kho"), ("ord_final_df", "Danh sách đơn hàng")]
         if key not in st.session_state or st.session_state[key].empty
@@ -394,7 +393,8 @@ def render_routing_engine_tab():
     df_wh = _sanitize_geo_df(st.session_state["wh_final_df"], "ID_WAREHOUSE", ["ID_WAREHOUSE", "NAME", "LOCATION", "LAT", "LNG"])
     df_ord = _sanitize_geo_df(
         st.session_state["ord_final_df"], "ORDER_ID",
-        ["ORDER_ID", "CUSTOMER_NAME", "LOCATION", "SHIFT", "BATCH", "BATCH_WINDOW", "TOTAL_WEIGHT_KG", "TOTAL_VOLUME_M3", "LAT", "LNG"]
+        ["ORDER_ID", "CUSTOMER_NAME", "LOCATION", "SHIFT", "BATCH", "BATCH_WINDOW",
+         "TOTAL_WEIGHT_KG", "TOTAL_VOLUME_M3", "SHIPPING_FEE", "COD_AMOUNT", "LAT", "LNG"]
     )
     veh_cols = ["ID_VEHICLE", "TRUCK", "MAX_WEIGHT_KG", "MAX_VOLUME_M3", "FIXED_COST", "VARIABLE_COST", "MAX_DISTANCE"]
     df_veh = st.session_state["fleet_final_df"].reindex(columns=veh_cols)
@@ -408,11 +408,19 @@ def render_routing_engine_tab():
         st.error("⛔ Dữ liệu Kho, Đơn hàng (có tọa độ VN) hoặc Xe hợp lệ đang trống. Vui lòng kiểm tra lại Tab 1!")
         return
 
-    df_ord["SHIFT"] = df_ord["SHIFT"].fillna("Ca Sáng (06:00 - 12:00)").astype(str).str.strip()
-    df_ord.loc[df_ord["SHIFT"] == "", "SHIFT"] = "Ca Sáng (06:00 - 12:00)"
+    # Chuẩn hóa chỉ còn 2 ca: Ca Sáng & Ca Chiều
+    shift_windows = st.session_state.get("shift_windows", {})
+    m_lbl = next((k for k in shift_windows if "sáng" in k.lower()), "Ca Sáng (06:00 - 11:00)")
+    a_lbl = next((k for k in shift_windows if "chiều" in k.lower()), "Ca Chiều (13:00 - 18:00)")
+
+    df_ord["SHIFT"] = df_ord["SHIFT"].fillna(m_lbl).astype(str).apply(
+        lambda s: a_lbl if ("chiều" in s.lower() or "pm" in s.lower() or "tối" in s.lower() or "đêm" in s.lower()) else m_lbl
+    )
     df_ord["BATCH"] = df_ord["BATCH"].fillna("Mẻ 1").astype(str).str.strip()
     df_ord.loc[df_ord["BATCH"] == "", "BATCH"] = "Mẻ 1"
-    df_ord["BATCH_WINDOW"] = df_ord["BATCH_WINDOW"].fillna("07:00 ➔ 12:00").astype(str).str.strip()
+    df_ord["BATCH_WINDOW"] = df_ord["BATCH_WINDOW"].fillna("06:00 ➔ 11:00").astype(str).str.strip()
+    df_ord["SHIPPING_FEE"] = to_float_series(df_ord["SHIPPING_FEE"])
+    df_ord["COD_AMOUNT"] = to_float_series(df_ord["COD_AMOUNT"])
 
     unique_shifts = sorted(df_ord["SHIFT"].unique(), key=_get_shift_order)
     st.info(
@@ -420,7 +428,6 @@ def render_routing_engine_tab():
         f"Phân bổ trên **{len(unique_shifts)} ca**: `{' ➔ '.join(unique_shifts)}`"
     )
 
-    # 2. Cấu hình phân cụm & tham số mô phỏng
     st.markdown("### ⚙️ Cấu Hình Phân Cụm & Tham Số Định Tuyến")
     c1, c2, c3, c4 = st.columns([1.8, 1.5, 1.5, 1.5])
     cluster_method = c1.selectbox(
@@ -443,7 +450,7 @@ def render_routing_engine_tab():
     )
     time_limit = c4.number_input(
         "⏱️ Thời gian giải / cụm (giây):",
-        min_value=1, max_value=30, value=4, step=1,
+        min_value=1, max_value=30, value=2, step=1,
         key="m3_tlim"
     )
 
@@ -453,14 +460,13 @@ def render_routing_engine_tab():
 
     pr_cfg = st.session_state.get("pre_routing_config", {})
     default_speed = float(pr_cfg.get("avg_speed_kmh", 35.0) or 35.0)
-    default_service = float(pr_cfg.get("service_time_mins", 15.0) or 15.0)
+    default_service = float(pr_cfg.get("service_time_mins", 10.0) or 10.0)
 
     avg_speed = d3.number_input("🚀 Vận tốc TB (km/h):", min_value=10.0, max_value=80.0, value=default_speed, step=5.0, key="m3_speed")
     service_mins = d4.number_input("⏱️ Bốc/dỡ mỗi điểm (phút):", min_value=2.0, max_value=60.0, value=default_service, step=1.0, key="m3_srv")
     time_col = f"{day_opt}_{ca_opt}"
 
-    # 3. Thực thi chạy phân cấp: Ca -> Mẻ -> Cụm -> OR-Tools -> Roll-up
-    if st.button("🚀 Chạy Phân Tuyến Phân Cấp (Ca ➔ Mẻ ➔ Cụm ➔ OR-Tools)", type="primary", use_container_width=True):
+    if st.button("🚀 Chạy Phân Tuyến Phân Cấp (Ca Sáng ➔ Ca Chiều ➔ Mẻ ➔ Cụm)", type="primary", use_container_width=True):
         progress_bar = st.progress(0.0)
         status_box = st.empty()
 
@@ -481,19 +487,27 @@ def render_routing_engine_tab():
             done_batches = 0
             method_short = "K-Medoids" if "K-Medoids" in cluster_method else "K-Means"
 
+            # Theo dõi giờ rảnh của từng xe xuyên suốt cả ngày (tránh trùng giờ xuất phát)
+            veh_free_min_map = {v["ID_VEHICLE"]: 0.0 for v in veh_tup}
+
             for shift_name in unique_shifts:
                 df_shift = df_ord[df_ord["SHIFT"] == shift_name].copy()
                 if df_shift.empty:
                     continue
 
+                shift_start_min = _get_shift_default_start_min(shift_name)
+                # Cập nhật mốc rảnh tối thiểu của xe bằng đầu ca mới nếu xe chưa bận quá giờ đó
+                for vid in veh_free_min_map:
+                    veh_free_min_map[vid] = max(veh_free_min_map[vid], float(shift_start_min))
+
                 batch_meta_list = []
                 for b_id, grp in df_shift.groupby("BATCH"):
                     b_win = grp["BATCH_WINDOW"].iloc[0] if "BATCH_WINDOW" in grp.columns else ""
-                    start_mins = _get_batch_start_minutes(b_id, b_win)
+                    start_mins = max(shift_start_min, _get_batch_start_minutes(b_id, b_win, shift_name))
                     batch_meta_list.append((start_mins, b_id, b_win))
                 batch_meta_list.sort(key=lambda x: (x[0], str(x[1])))
 
-                shift_routes_cnt, shift_raw_km, shift_adj_km, shift_cost = 0, 0.0, 0.0, 0.0
+                shift_routes_cnt, shift_raw_km, shift_adj_km, shift_cost, shift_rev, shift_cod = 0, 0.0, 0.0, 0.0, 0.0, 0.0
                 shift_assigned_orders = 0
 
                 for batch_start_mins, batch_id, batch_win in batch_meta_list:
@@ -519,14 +533,17 @@ def render_routing_engine_tab():
                         k_clusters = min(int(fixed_k), n_batch_ord)
                     else:
                         min_k_safe = math.ceil(n_batch_ord / max(1, MAX_NODES_LIMIT - num_wh))
-                        k_clusters = max(min_k_safe, min(n_batch_ord, math.ceil(n_batch_ord / 15)))
+                        k_clusters = max(min_k_safe, min(n_batch_ord, math.ceil(n_batch_ord / 20)))
 
                     eff_method = method_short if ord_sub_mat is not None else "K-Means"
                     labels = _cluster_orders(df_batch, k_clusters, method=eff_method, ord_dist_mat=ord_sub_mat)
                     df_batch["CLUSTER_ID"] = labels
 
-                    batch_routes_cnt, batch_raw_km, batch_adj_km, batch_cost = 0, 0.0, 0.0, 0.0
+                    batch_routes_cnt, batch_raw_km, batch_adj_km, batch_cost, batch_rev, batch_cod = 0, 0.0, 0.0, 0.0, 0.0, 0.0
                     batch_assigned_orders = 0
+
+                    # Ưu tiên xếp các xe rảnh sớm nhất lên đầu danh sách để chia đều tải cho hạm đội
+                    sorted_veh_tup = tuple(sorted(veh_tup, key=lambda v: veh_free_min_map.get(v["ID_VEHICLE"], 0.0)))
 
                     for c_idx in sorted(df_batch["CLUSTER_ID"].unique()):
                         ord_mask = np.where(df_batch["CLUSTER_ID"].to_numpy() == c_idx)[0]
@@ -553,19 +570,27 @@ def render_routing_engine_tab():
                         df_c_clean = df_cluster.assign(
                             TOTAL_WEIGHT_KG=to_float_series(df_cluster["TOTAL_WEIGHT_KG"]),
                             TOTAL_VOLUME_M3=to_float_series(df_cluster["TOTAL_VOLUME_M3"]),
-                        )[["ORDER_ID", "CUSTOMER_NAME", "LOCATION", "TOTAL_WEIGHT_KG", "TOTAL_VOLUME_M3"]]
+                            SHIPPING_FEE=to_float_series(df_cluster["SHIPPING_FEE"]),
+                            COD_AMOUNT=to_float_series(df_cluster["COD_AMOUNT"]),
+                        )[["ORDER_ID", "CUSTOMER_NAME", "LOCATION", "TOTAL_WEIGHT_KG", "TOTAL_VOLUME_M3", "SHIPPING_FEE", "COD_AMOUNT"]]
                         c_ord_tup = tuple(df_c_clean.to_dict("records"))
+
+                        # Sắp xếp lại danh sách xe theo giờ rảnh trước mỗi cụm để xe nào về kho sớm chạy tiếp
+                        sorted_veh_tup = tuple(sorted(veh_tup, key=lambda v: veh_free_min_map.get(v["ID_VEHICLE"], 0.0)))
 
                         ctx_meta = {
                             "SHIFT": shift_name,
                             "BATCH": batch_id,
                             "BATCH_WINDOW": batch_win,
                             "CLUSTER": cluster_name,
-                            "START_MIN": batch_start_mins,
+                            "START_MIN": batch_start_min,
                             "SPEED_KMH": avg_speed,
                             "SERVICE_MINS": service_mins
                         }
-                        res_c = _solve_vrp(wh_tup, c_ord_tup, veh_tup, c_raw_mat, c_adj_mat, int(time_limit), ctx_meta)
+                        res_c = _solve_vrp(
+                            wh_tup, c_ord_tup, sorted_veh_tup, c_raw_mat, c_adj_mat,
+                            int(time_limit), ctx_meta, veh_free_min_map
+                        )
 
                         c_routes = res_c.get("routes", [])
                         c_stops = res_c.get("stops", [])
@@ -577,7 +602,9 @@ def render_routing_engine_tab():
 
                         c_raw_sum = sum(r["Quãng Đường OSRM (km)"] for r in c_routes)
                         c_adj_sum = sum(r["Quãng Đường Quy Đổi K_ij (km)"] for r in c_routes)
-                        c_cost_sum = sum(r["Chi Phí Dự Kiến (VNĐ)"] for r in c_routes)
+                        c_cost_sum = sum(r["Chi Phí Vận Hành (VNĐ)"] for r in c_routes)
+                        c_rev_sum = sum(r["Doanh Thu Phí Ship (VNĐ)"] for r in c_routes)
+                        c_cod_sum = sum(r["Tổng Tiền COD (VNĐ)"] for r in c_routes)
                         c_assigned = len(df_cluster) - len(c_unassigned)
 
                         cluster_records.append({
@@ -589,16 +616,18 @@ def render_routing_engine_tab():
                             "Đơn Đã Xếp": c_assigned,
                             "Số Tuyến Xe": len(c_routes),
                             "Tổng Tải (kg)": round(df_c_clean["TOTAL_WEIGHT_KG"].sum(), 1),
-                            "Tổng Thể Tích (m³)": round(df_c_clean["TOTAL_VOLUME_M3"].sum(), 3),
                             "Quãng Đường OSRM (km)": round(c_raw_sum, 2),
-                            "Quãng Đường Quy Đổi K_ij (km)": round(c_adj_sum, 2),
-                            "Chi Phí Dự Kiến (VNĐ)": round(c_cost_sum, 0)
+                            "Doanh Thu Ship (VNĐ)": round(c_rev_sum, 0),
+                            "Chi Phí Xe (VNĐ)": round(c_cost_sum, 0),
+                            "Lợi Nhuận (VNĐ)": round(c_rev_sum - c_cost_sum, 0),
                         })
 
                         batch_routes_cnt += len(c_routes)
                         batch_raw_km += c_raw_sum
                         batch_adj_km += c_adj_sum
                         batch_cost += c_cost_sum
+                        batch_rev += c_rev_sum
+                        batch_cod += c_cod_sum
                         batch_assigned_orders += c_assigned
 
                     batch_records.append({
@@ -610,16 +639,19 @@ def render_routing_engine_tab():
                         "Đơn Đã Xếp": batch_assigned_orders,
                         "Tổng Tuyến Xe": batch_routes_cnt,
                         "Tổng Tải Mẻ (kg)": round(df_batch["TOTAL_WEIGHT_KG"].sum(), 1),
-                        "Tổng Thể Tích Mẻ (m³)": round(df_batch["TOTAL_VOLUME_M3"].sum(), 3),
                         "Quãng Đường OSRM (km)": round(batch_raw_km, 2),
-                        "Quãng Đường Quy Đổi K_ij (km)": round(batch_adj_km, 2),
-                        "Chi Phí Mẻ (VNĐ)": round(batch_cost, 0)
+                        "Doanh Thu Ship (VNĐ)": round(batch_rev, 0),
+                        "Chi Phí Xe (VNĐ)": round(batch_cost, 0),
+                        "Lợi Nhuận Mẻ (VNĐ)": round(batch_rev - batch_cost, 0),
+                        "Tiền COD (VNĐ)": round(batch_cod, 0),
                     })
 
                     shift_routes_cnt += batch_routes_cnt
                     shift_raw_km += batch_raw_km
                     shift_adj_km += batch_adj_km
                     shift_cost += batch_cost
+                    shift_rev += batch_rev
+                    shift_cod += batch_cod
                     shift_assigned_orders += batch_assigned_orders
 
                     done_batches += 1
@@ -632,10 +664,11 @@ def render_routing_engine_tab():
                     "Đơn Đã Xếp": shift_assigned_orders,
                     "Tổng Tuyến Xe": shift_routes_cnt,
                     "Tổng Tải Ca (kg)": round(df_shift["TOTAL_WEIGHT_KG"].sum(), 1),
-                    "Tổng Thể Tích Ca (m³)": round(df_shift["TOTAL_VOLUME_M3"].sum(), 3),
                     "Quãng Đường OSRM (km)": round(shift_raw_km, 2),
-                    "Quãng Đường Quy Đổi K_ij (km)": round(shift_adj_km, 2),
-                    "Chi Phí Ca (VNĐ)": round(shift_cost, 0)
+                    "Doanh Thu Ship (VNĐ)": round(shift_rev, 0),
+                    "Chi Phí Xe (VNĐ)": round(shift_cost, 0),
+                    "Lợi Nhuận Ca (VNĐ)": round(shift_rev - shift_cost, 0),
+                    "Tiền COD (VNĐ)": round(shift_cod, 0),
                 })
 
             status_box.empty()
@@ -665,7 +698,6 @@ def render_routing_engine_tab():
             st.error(f"❌ Lỗi xử lý định tuyến phân cấp: {e}")
             return
 
-    # 4. Hiển thị kết quả tổng hợp đa tầng & Dòng thời gian điều phối
     if "m3_view" in st.session_state and "shift_summary" in st.session_state["m3_view"]:
         view = st.session_state["m3_view"]
         res = view["res"]
@@ -680,29 +712,31 @@ def render_routing_engine_tab():
         routes_df = pd.DataFrame(res["routes"])
         stops_df = pd.DataFrame(res["stops"])
 
+        tot_rev = routes_df["Doanh Thu Phí Ship (VNĐ)"].sum()
+        tot_cost = routes_df["Chi Phí Vận Hành (VNĐ)"].sum()
+        tot_profit = tot_rev - tot_cost
+        tot_cod = routes_df["Tổng Tiền COD (VNĐ)"].sum()
+
         st.divider()
-        k1, k2, k3, k4 = st.columns(4)
+        k1, k2, k3, k4, k5 = st.columns(5)
         k1.metric("Tổng Lượt Xe Chạy", f"{len(routes_df)} lượt")
-        k2.metric("Quãng Đường OSRM Gốc", f"{routes_df['Quãng Đường OSRM (km)'].sum():,.1f} km")
-        k3.metric("Quãng Đường Quy Đổi K_ij", f"{routes_df['Quãng Đường Quy Đổi K_ij (km)'].sum():,.1f} km")
-        k4.metric("Tổng Chi Phí Toàn Ngày", f"{routes_df['Chi Phí Dự Kiến (VNĐ)'].sum():,.0f} đ")
+        k2.metric("Quãng Đường OSRM", f"{routes_df['Quãng Đường OSRM (km)'].sum():,.1f} km")
+        k3.metric("Doanh Thu Phí Ship", f"{tot_rev:,.0f} đ")
+        k4.metric("Chi Phí Vận Hành", f"{tot_cost:,.0f} đ")
+        k5.metric("Lợi Nhuận Gộp", f"{tot_profit:,.0f} đ", delta=f"COD: {tot_cod:,.0f} đ")
 
         if res["unassigned"]:
             st.warning(f"⚠️ Có **{len(res['unassigned'])} đơn** chưa xếp được do vượt sức chứa hạm đội trong cụm: `{', '.join(res['unassigned'])}`")
 
-        # Tầng 1: Tổng hợp theo Ca
-        st.markdown("### 🌅 1. Tổng Hợp Theo CA GIAO (Thứ tự chạy: Sáng ➔ Chiều ➔ Đêm)")
+        st.markdown("### 🌅 1. Tổng Hợp Theo CA GIAO (Ca Sáng ➔ Ca Chiều)")
         st.dataframe(shift_df, use_container_width=True, hide_index=True)
 
-        # Tầng 2: Tổng hợp theo Mẻ trong từng Ca
         st.markdown("### 🗂️ 2. Tổng Hợp Theo MẺ NHẬP KHO (Thứ tự nhập kho: Sớm ➔ Muộn)")
         st.dataframe(batch_df, use_container_width=True, hide_index=True)
 
-        # Tầng 3: Tổng hợp theo Cụm K-Means / K-Medoids
         st.markdown("### 🧭 3. Chi Tiết Phân Cụm Địa Lý Trong Từng Mẻ")
         st.dataframe(cluster_df, use_container_width=True, hide_index=True)
 
-        # Tầng 4: Bộ lọc & Dòng thời gian điều phối trực quan + Bảng chi tiết
         st.divider()
         st.markdown("### 🕒 4. Dòng Thời Gian Điều Phối & Lộ Trình Chi Tiết")
         f1, f2 = st.columns(2)
@@ -719,7 +753,6 @@ def render_routing_engine_tab():
             disp_routes = disp_routes[disp_routes["Mẻ Nhập Kho"] == sel_batch]
             disp_stops = disp_stops[disp_stops["Mẻ Nhập Kho"] == sel_batch]
 
-        # Gọi component giao diện Timeline từ routing_timeline.py
         render_dispatch_timeline(
             disp_routes.to_dict("records"),
             disp_stops.to_dict("records"),
