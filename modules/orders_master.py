@@ -7,13 +7,16 @@ from modules.utils_master import (
     validate_id_and_rules, render_data_source_ui, free_memory,
     render_semantic_mapping, extract_mapped_records, render_export_excel_button
 )
+from modules2.orders_solving import detect_urgent
 
 SHIFT_OPTIONS = ["Ca Sáng", "Ca Chiều"]
+STATUS_OPTIONS = ["Thường", "Hỏa tốc"]
 
 ORDER_FIELDS_WITH_PROD = {
     "ORDER_ID":      ["mã đơn", "order id", "vận đơn", "tracking", "mã vận đơn", "id đơn", "order_id"],
     "INBOUND_TIME":  ["thời gian nhập kho", "giờ nhập kho", "inbound time", "inbound_time", "nhập kho", "giờ vào kho"],
     "SHIFT":         ["ca giao", "ca vận chuyển", "shift", "ca", "delivery shift"],
+    "STATUS":        ["tình trạng", "tình trạng đơn", "status", "mức độ ưu tiên", "loại dịch vụ", "priority"],
     "DELIVERY_NOTE": ["ghi chú", "ghi chú giao", "note", "delivery note", "delivery_note", "yêu cầu giao"],
     "CUSTOMER_ID":   ["sđt", "số điện thoại", "phone", "customer id", "mã khách", "customer_id"],
     "CUSTOMER_NAME": ["tên khách", "người nhận", "customer name", "customer", "khách hàng", "customer_name"],
@@ -28,6 +31,7 @@ ORDER_FIELDS_DIRECT = {
     "ORDER_ID":        ORDER_FIELDS_WITH_PROD["ORDER_ID"],
     "INBOUND_TIME":    ORDER_FIELDS_WITH_PROD["INBOUND_TIME"],
     "SHIFT":           ORDER_FIELDS_WITH_PROD["SHIFT"],
+    "STATUS":          ORDER_FIELDS_WITH_PROD["STATUS"],
     "DELIVERY_NOTE":   ORDER_FIELDS_WITH_PROD["DELIVERY_NOTE"],
     "CUSTOMER_ID":     ORDER_FIELDS_WITH_PROD["CUSTOMER_ID"],
     "CUSTOMER_NAME":   ORDER_FIELDS_WITH_PROD["CUSTOMER_NAME"],
@@ -102,6 +106,7 @@ def _process_record(rec: dict, product_lookup: dict, use_product_master: bool, d
     inb_time = _normalize_inbound_time(rec.get("INBOUND_TIME"))
     deliv_note = str(rec.get("DELIVERY_NOTE") or "").strip()
     shift_val = _normalize_shift_raw(rec.get("SHIFT"), deliv_note)
+    is_urgent = detect_urgent(f"{rec.get('STATUS') or ''} | {deliv_note}")
 
     if use_product_master:
         unit_vol, unit_wt = product_lookup.get(prod_id.upper(), (0.0, 0.0))
@@ -117,6 +122,7 @@ def _process_record(rec: dict, product_lookup: dict, use_product_master: bool, d
         "ORDER_ID":        str(rec.get("ORDER_ID") or "").strip(),
         "INBOUND_TIME":    inb_time,
         "SHIFT":           shift_val,
+        "STATUS":          "Hỏa tốc" if is_urgent else "Thường",
         "DELIVERY_NOTE":   deliv_note,
         "CUSTOMER_ID":     str(rec.get("CUSTOMER_ID") or "").strip(),
         "CUSTOMER_NAME":   str(rec.get("CUSTOMER_NAME") or "Khách lẻ").strip(),
@@ -183,6 +189,7 @@ def render_orders_input_section():
             "ORDER_ID":      ["ORD_001", "ORD_002", "ORD_003"],
             "INBOUND_TIME":  ["07:15", "07:25", "08:05"],
             "SHIFT":         ["Ca Sáng", "", "Ca Chiều"],
+            "STATUS":        ["Thường", "Hỏa tốc", "Thường"],
             "DELIVERY_NOTE": ["Giao giờ hành chính", "", "Giao sau 18h"],
             "CUSTOMER_ID":   ["0912345678", "0987654321", "0905112233"],
             "CUSTOMER_NAME": ["Nguyễn Văn An", "Trần Thị Bình", "Lê Hoàng Nam"],
@@ -198,6 +205,7 @@ def render_orders_input_section():
         })
         col_cfg = {
             "SHIFT":        st.column_config.SelectboxColumn("Ca giao (trống = tự chia)", options=["", *SHIFT_OPTIONS]),
+            "STATUS":       st.column_config.SelectboxColumn("Tình trạng", options=STATUS_OPTIONS),
             "ID_PRODUCT":   st.column_config.SelectboxColumn("Mã sản phẩm*", options=list(product_lookup.keys()), required=True),
             "QUANTITY":     st.column_config.NumberColumn("Số lượng*", min_value=1, step=1, required=True),
             "SHIPPING_FEE": st.column_config.NumberColumn("Phí vận chuyển (VNĐ)", min_value=0, step=1000),
@@ -210,6 +218,7 @@ def render_orders_input_section():
             "ORDER_ID":        ["SN7901496591", "SN3831853966", "SN9749850215"],
             "INBOUND_TIME":    ["07:23", "07:23", "07:25"],
             "SHIFT":           ["Ca Sáng", "", "Ca Chiều"],
+            "STATUS":          ["Thường", "Hỏa tốc", "Thường"],
             "DELIVERY_NOTE":   ["Giao giờ hành chính", "", "Giao sau 18h"],
             "CUSTOMER_ID":     ["0597230924", "0937648459", "084337299132"],
             "CUSTOMER_NAME":   ["Phạm Bích Nhung", "Mai Diệu Nga", "Vũ Văn Đức"],
@@ -227,6 +236,7 @@ def render_orders_input_section():
         })
         col_cfg = {
             "SHIFT":           st.column_config.SelectboxColumn("Ca giao (trống = tự chia)", options=["", *SHIFT_OPTIONS]),
+            "STATUS":          st.column_config.SelectboxColumn("Tình trạng", options=STATUS_OPTIONS),
             "QUANTITY":        st.column_config.NumberColumn("Số kiện / SL", min_value=1, step=1),
             "TOTAL_WEIGHT_KG": st.column_config.NumberColumn("Khối lượng (kg)*", min_value=0.0, step=0.1, required=True),
             "TOTAL_VOLUME_M3": st.column_config.NumberColumn("Thể tích (m³)", min_value=0.0, step=0.001),
@@ -384,12 +394,13 @@ def render_orders_input_section():
             )
 
         call_cols = [
-            "ORDER_ID", "CUSTOMER_ID", "CUSTOMER_NAME", "LOCATION_RAW",
+            "ORDER_ID", "STATUS", "CUSTOMER_ID", "CUSTOMER_NAME", "LOCATION_RAW",
             "ID_PRODUCT", "TOTAL_WEIGHT_KG", "SHIPPING_FEE", "COD_AMOUNT", "LÝ_DO_LỖI"
         ]
         avail_call_cols = [c for c in call_cols if c in error_pool_df.columns]
         call_list_df = error_pool_df[avail_call_cols].rename(columns={
             "ORDER_ID":        "Mã Vận Đơn",
+            "STATUS":          "Tình Trạng",
             "CUSTOMER_ID":     "📞 SĐT Người Nhận",
             "CUSTOMER_NAME":   "Tên Khách Hàng",
             "LOCATION_RAW":    "Địa Chỉ Gốc Bị Lỗi",
@@ -417,7 +428,7 @@ def render_orders_input_section():
         st.divider()
         st.markdown(f"### 📋 Danh Sách Đơn Hàng Sạch Sẵn Sàng Phân Tuyến ({len(st.session_state['ord_final_df']):,} đơn)")
         col_order = [
-            "ORDER_ID", "INBOUND_TIME", "SHIFT", "DELIVERY_NOTE",
+            "ORDER_ID", "INBOUND_TIME", "SHIFT", "STATUS", "DELIVERY_NOTE",
             "CUSTOMER_ID", "CUSTOMER_NAME", "LOCATION", "ID_PRODUCT", "QUANTITY",
             "TOTAL_VOLUME_M3", "TOTAL_WEIGHT_KG", "SHIPPING_FEE", "COD_AMOUNT",
             "LAT", "LNG", "TRẠNG_THÁI_GEOCODE", "KIỂM_TRA"
