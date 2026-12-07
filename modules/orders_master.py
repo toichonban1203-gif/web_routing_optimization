@@ -18,40 +18,37 @@ except Exception:
 ORDER_FIELDS_WITH_PROD = {
     "ORDER_ID":      ["mã vận đơn", "mã đơn", "order id", "order code", "mã đơn hàng", "id_order", "order_id"],
     "ORDER_DATE":    ["thời gian tạo đơn", "ngày tạo đơn", "ngày đặt", "order date", "order_date"],
-    "DELIVERY_DATE": ["ngày giao", "delivery date", "delivery_date", "ngày cần giao", "ship date"],
     "INBOUND_TIME":  ["thời gian nhập kho", "giờ nhập kho", "nhập kho", "inbound time"],
     "SHIFT":         ["ca", "shift", "kíp", "buổi", "ca giao", "ca làm việc"],
     "DELIVERY_NOTE": ["ghi chú giao hàng", "ghi chú", "note", "delivery note"],
     "CUSTOMER_ID":   ["sđt người nhận", "sđt", "số điện thoại", "mã khách", "customer id", "customer_id", "mã kh"],
     "CUSTOMER_NAME": ["tên người nhận", "người nhận", "tên khách", "customer name", "customer_name", "tên kh"],
-    "TYPE":          ["loại đơn", "order type", "type", "loại khách", "channel", "kênh bán", "b2b/b2c"],
     "LOCATION":      ["địa chỉ", "location", "address", "địa chỉ giao", "điểm giao"],
     "PRODUCT_ID":    ["mã sản phẩm", "product id", "sku", "mã sp", "product_id", "loại hàng"],
-    "QUANTITY":      ["số lượng", "qty", "quantity", "units", "sl"]
+    "QUANTITY":      ["số lượng", "qty", "quantity", "units", "sl"],
+    "SHIPPING_FEE":  ["phí vận chuyển", "phí ship", "cước vận chuyển", "shipping fee", "revenue", "doanh thu"],
+    "COD_AMOUNT":    ["tiền thu hộ", "cod", "tiền thu hộ cod", "cod amount", "thu hộ"]
 }
 
-# Bộ trường khi KHÔNG dùng Product Master (Bưu cục / 3PL / Chuyển phát nhanh)
+# Bộ trường tinh gọn khi KHÔNG dùng Product Master (Chuẩn Bưu cục / 3PL)
 ORDER_FIELDS_DIRECT = {
     "ORDER_ID":        ["mã vận đơn", "mã đơn", "order id", "order code", "mã đơn hàng", "id_order", "order_id"],
-    "ORDER_DATE":      ["thời gian tạo đơn", "ngày tạo đơn", "ngày đặt", "order date", "order_date"],
-    "DELIVERY_DATE":   ["ngày giao", "delivery date", "delivery_date", "ngày cần giao", "ship date"],
     "INBOUND_TIME":    ["thời gian nhập kho", "giờ nhập kho", "nhập kho", "inbound time"],
     "SHIFT":           ["ca", "shift", "kíp", "buổi", "ca giao", "ca làm việc"],
     "DELIVERY_NOTE":   ["ghi chú giao hàng", "ghi chú", "note", "delivery note"],
-    "SERVICE_TYPE":    ["dịch vụ", "gói dịch vụ", "service", "loại dịch vụ"],
     "CUSTOMER_ID":     ["sđt người nhận", "sđt", "số điện thoại", "mã khách", "customer id", "customer_id", "mã kh"],
     "CUSTOMER_NAME":   ["tên người nhận", "người nhận", "tên khách", "customer name", "customer_name", "tên kh"],
-    "TYPE":            ["loại đơn", "order type", "type", "loại khách", "channel", "kênh bán", "b2b/b2c"],
     "LOCATION":        ["địa chỉ", "location", "address", "địa chỉ giao", "điểm giao"],
     "PRODUCT_ID":      ["loại hàng", "mã sản phẩm", "tên hàng", "product id", "sku", "mã sp", "hàng hóa"],
     "QUANTITY":        ["số lượng", "số kiện", "qty", "quantity", "units", "sl", "kiện"],
     "TOTAL_WEIGHT_KG": ["khối lượng (kg)", "khối lượng", "tổng trọng lượng", "trọng lượng", "weight", "total_weight_kg", "weight_kg", "kg"],
-    "TOTAL_VOLUME_M3": ["tổng thể tích", "thể tích", "volume", "total_volume_m3", "volume_m3", "m3", "cbm"]
+    "TOTAL_VOLUME_M3": ["tổng thể tích", "thể tích", "volume", "total_volume_m3", "volume_m3", "m3", "cbm"],
+    "SHIPPING_FEE":    ["phí vận chuyển", "phí ship", "cước vận chuyển", "shipping fee", "revenue", "doanh thu"],
+    "COD_AMOUNT":      ["tiền thu hộ", "cod", "tiền thu hộ cod", "cod amount", "thu hộ"]
 }
 
 SHIFT_OPTIONS = ["Ca Sáng", "Ca Chiều", "Ca Đêm"]
 
-# Bảng ước tính khối lượng mặc định theo loại hàng khi bưu cục nhập thiếu cân nặng
 CATEGORY_DEFAULT_KG = {
     "mỹ phẩm": 0.3,
     "thời trang": 0.5,
@@ -113,38 +110,32 @@ def _infer_shift(shift_raw: str, note_raw: str, inbound_hhmm: str) -> str:
     return "Ca Sáng"
 
 def _deep_clean_address(addr: str) -> str:
-    """Làm sạch sâu lần 2 cho địa chỉ khó geocode: bỏ mô tả trong ngoặc, bỏ ngõ/ngách, chuẩn hóa hành chính."""
+    """Làm sạch sâu lần 2 cho địa chỉ khó geocode."""
     s = str(addr or "").strip()
     if not s:
         return ""
-    # 1. Xóa phần ghi chú trong ngoặc đơn (vd: "(đối diện chợ)", "(gần cổng làng)")
     s = re.sub(r"\([^)]*\)", " ", s)
-    # 2. Xóa các cụm số nhà, ngõ, ngách, hẻm sâu ở đầu địa chỉ để giữ lại tên Đường / Phố / Phường / Quận
     s = re.sub(
         r"^(số\s*\d+[a-zA-Z0-9/-]*\s*,?\s*)?(ngách\s*\d+[a-zA-Z0-9/-]*\s*,?\s*)?(ngõ\s*\d+[a-zA-Z0-9/-]*\s*,?\s*)?(hẻm\s*\d+[a-zA-Z0-9/-]*\s*,?\s*)?",
         "",
         s,
         flags=re.IGNORECASE
     )
-    # 3. Chuẩn hóa từ viết tắt hành chính
     s = re.sub(r"\bP\.\s*", "Phường ", s, flags=re.IGNORECASE)
     s = re.sub(r"\bQ\.\s*", "Quận ", s, flags=re.IGNORECASE)
     s = re.sub(r"\bTP\.\s*", "Thành phố ", s, flags=re.IGNORECASE)
     s = re.sub(r"\bTX\.\s*", "Thị xã ", s, flags=re.IGNORECASE)
-    # 4. Gom khoảng trắng thừa
     s = re.sub(r"\s+", " ", s).strip(" ,.-")
     return s
 
 def _estimate_missing_weight(prod_category: str) -> float:
-    """Ước tính trọng lượng tối thiểu theo loại hàng nếu file bưu cục để trống cột cân nặng."""
     cat_low = str(prod_category or "").lower()
     for kw, default_kg in CATEGORY_DEFAULT_KG.items():
         if kw in cat_low:
             return default_kg
-    return 0.5  # Mặc định 0.5 kg cho kiện bưu chính thông thường
+    return 0.5
 
 def _is_row_clean(row: pd.Series, do_geocode: bool) -> tuple[bool, str]:
-    """Kiểm tra 1 dòng đơn hàng đã hoàn toàn sạch (cả nghiệp vụ lẫn tọa độ) hay chưa."""
     reasons = []
     check_str = str(row.get("KIỂM_TRA", ""))
     if check_str and not check_str.startswith("✅"):
@@ -165,12 +156,13 @@ def _process_record(rec: dict, product_lookup: dict, use_product_master: bool, d
     shift = _infer_shift(rec.get("SHIFT"), note_str, inbound_hhmm)
 
     cust_name = str(rec.get("CUSTOMER_NAME") or "").strip() or "Khách lẻ"
-    type_raw = str(rec.get("TYPE") or "").upper()
-    cust_type = "B2B" if ("B2B" in type_raw or "CÔNG TY" in cust_name.upper()) else "B2C"
+    cust_type = "B2B" if "CÔNG TY" in cust_name.upper() else "B2C"
 
     prod_id = str(rec.get("PRODUCT_ID") or "").strip()
     qty = max(1, int(parse_num(rec.get("QUANTITY")) or 1))
-    service_str = str(rec.get("SERVICE_TYPE") or "Tiêu chuẩn").strip()
+
+    ship_fee = max(0.0, round(parse_num(rec.get("SHIPPING_FEE")), 0))
+    cod_amt = max(0.0, round(parse_num(rec.get("COD_AMOUNT")), 0))
 
     if use_product_master:
         prod_info = product_lookup.get(prod_id, {"volume_m3": 0.0, "weight_kg": 0.0})
@@ -191,10 +183,8 @@ def _process_record(rec: dict, product_lookup: dict, use_product_master: bool, d
     return {
         "ORDER_ID":        str(rec.get("ORDER_ID") or "").strip(),
         "ORDER_DATE":      _parse_date(rec.get("ORDER_DATE")),
-        "DELIVERY_DATE":   _parse_date(rec.get("DELIVERY_DATE")),
         "INBOUND_TIME":    inbound_hhmm,
         "SHIFT":           shift,
-        "SERVICE_TYPE":    service_str,
         "DELIVERY_NOTE":   note_str,
         "CUSTOMER_ID":     str(rec.get("CUSTOMER_ID") or "").strip(),
         "CUSTOMER_NAME":   cust_name,
@@ -203,7 +193,9 @@ def _process_record(rec: dict, product_lookup: dict, use_product_master: bool, d
         "PRODUCT_ID":      prod_id,
         "QUANTITY":        qty,
         "TOTAL_VOLUME_M3": total_vol,
-        "TOTAL_WEIGHT_KG": total_wt
+        "TOTAL_WEIGHT_KG": total_wt,
+        "SHIPPING_FEE":    ship_fee,
+        "COD_AMOUNT":      cod_amt
     }
 
 def _get_validator(use_product_master: bool):
@@ -247,7 +239,7 @@ def render_orders_input_section():
     else:
         c_info, c_dens = st.columns([2.2, 1])
         c_info.info(
-            "📦 **Chế độ Bưu cục / 3PL (Quét trực tiếp file đơn hàng):** Tự nhận diện `Mã vận đơn`, `Thời gian nhập kho`, `Ghi chú giao hàng`, `Khối lượng (kg)`, `SĐT người nhận`..."
+            "📦 **Chế độ Bưu cục / 3PL (Quét trực tiếp file đơn hàng):** Tự nhận diện `Mã vận đơn`, `Thời gian nhập kho`, `Ghi chú`, `Khối lượng (kg)`, `Phí vận chuyển` & `Tiền thu hộ COD`."
         )
         density_kg_per_m3 = c_dens.number_input(
             "⚖️ Tỷ trọng quy đổi nếu thiếu cột Thể tích (kg/m³):",
@@ -261,35 +253,32 @@ def render_orders_input_section():
         seed_df = pd.DataFrame({
             "ORDER_ID":      ["ORD_001", "ORD_002", "ORD_003"],
             "ORDER_DATE":    [today] * 3,
-            "DELIVERY_DATE": [today] * 3,
             "INBOUND_TIME":  ["07:15", "07:20", "08:05"],
             "SHIFT":         ["Ca Sáng", "Ca Chiều", "Ca Sáng"],
             "CUSTOMER_ID":   ["0912345678", "0987654321", "0901122334"],
             "CUSTOMER_NAME": ["Công ty A", "Nguyễn Văn B", "Trần Văn C"],
-            "TYPE":          ["B2B", "B2C", "B2C"],
             "LOCATION":      ["Số 1 Tràng Tiền, Hà Nội", "123 Cầu Giấy, Hà Nội", "Thành phố Bắc Ninh, Bắc Ninh"],
             "PRODUCT_ID":    ["SKU_01", "SKU_02", "SKU_03"],
-            "QUANTITY":      [10, 5, 12]
+            "QUANTITY":      [10, 5, 12],
+            "SHIPPING_FEE":  [50000, 35000, 120000],
+            "COD_AMOUNT":    [0, 450000, 0]
         })
         col_cfg = {
-            "SHIFT":    st.column_config.SelectboxColumn("Ca giao hàng", options=SHIFT_OPTIONS, required=True),
-            "TYPE":     st.column_config.SelectboxColumn("Loại khách hàng", options=["B2B", "B2C"], required=True),
-            "QUANTITY": st.column_config.NumberColumn("Số lượng (Units)", min_value=1, step=1)
+            "SHIFT":        st.column_config.SelectboxColumn("Ca giao hàng", options=SHIFT_OPTIONS, required=True),
+            "QUANTITY":     st.column_config.NumberColumn("Số lượng (Units)", min_value=1, step=1),
+            "SHIPPING_FEE": st.column_config.NumberColumn("Phí vận chuyển (VNĐ)", min_value=0, step=1000),
+            "COD_AMOUNT":   st.column_config.NumberColumn("Tiền thu hộ COD (VNĐ)", min_value=0, step=1000)
         }
         field_schema = ORDER_FIELDS_WITH_PROD
         widget_suffix = "ord_with_prod"
     else:
         seed_df = pd.DataFrame({
             "ORDER_ID":        ["SN7901496591", "SN3831853966", "SN9749850215"],
-            "ORDER_DATE":      [today] * 3,
-            "DELIVERY_DATE":   [today] * 3,
             "INBOUND_TIME":    ["07:23", "07:23", "07:23"],
             "SHIFT":           ["Ca Sáng", "Ca Sáng", "Ca Sáng"],
-            "SERVICE_TYPE":    ["Tiêu chuẩn", "Tiêu chuẩn", "Nhanh"],
             "DELIVERY_NOTE":   ["Giao giờ hành chính", "", "Giao buổi sáng"],
             "CUSTOMER_ID":     ["0597230924", "0937648459", "084337299132"],
             "CUSTOMER_NAME":   ["Phạm Bích Nhung", "Mai Diệu Nga", "Vũ Văn Đức"],
-            "TYPE":            ["B2C", "B2C", "B2C"],
             "LOCATION":        [
                 "Số 58 ngõ 194 Phố Kim Mã Phường Kim Mã Quận Ba Đình Hà Nội",
                 "Số 52 ngõ 137 Phố Giáp Nhị Phường Thịnh Liệt Quận Hoàng Mai Hà Nội",
@@ -298,14 +287,17 @@ def render_orders_input_section():
             "PRODUCT_ID":      ["Thời trang", "Mỹ phẩm", "Sách - VPP"],
             "QUANTITY":        [1, 1, 1],
             "TOTAL_WEIGHT_KG": [1.1, 0.1, 1.8],
-            "TOTAL_VOLUME_M3": [0.0044, 0.0004, 0.0072]
+            "TOTAL_VOLUME_M3": [0.0044, 0.0004, 0.0072],
+            "SHIPPING_FEE":    [20000, 15000, 22500],
+            "COD_AMOUNT":      [387000, 0, 283000]
         })
         col_cfg = {
             "SHIFT":           st.column_config.SelectboxColumn("Ca giao hàng", options=SHIFT_OPTIONS, required=True),
-            "TYPE":            st.column_config.SelectboxColumn("Loại khách hàng", options=["B2B", "B2C"], required=True),
             "QUANTITY":        st.column_config.NumberColumn("Số kiện / SL", min_value=1, step=1),
             "TOTAL_WEIGHT_KG": st.column_config.NumberColumn("Khối lượng (kg)*", min_value=0.0, step=0.1, required=True),
-            "TOTAL_VOLUME_M3": st.column_config.NumberColumn("Thể tích (m³)", min_value=0.0, step=0.001)
+            "TOTAL_VOLUME_M3": st.column_config.NumberColumn("Thể tích (m³)", min_value=0.0, step=0.001),
+            "SHIPPING_FEE":    st.column_config.NumberColumn("Phí vận chuyển (VNĐ)", min_value=0, step=1000),
+            "COD_AMOUNT":      st.column_config.NumberColumn("Tiền thu hộ COD (VNĐ)", min_value=0, step=1000)
         }
         field_schema = ORDER_FIELDS_DIRECT
         widget_suffix = "ord_direct"
@@ -355,7 +347,6 @@ def render_orders_input_section():
                 pd.DataFrame(processed_rows), "ORDER_ID", _get_validator(use_product_master)
             )
 
-            # Tách dữ liệu thành 2 Pool: Pool Sạch (đưa đi định tuyến) & Pool Lỗi (để làm sạch lần 2)
             clean_mask, err_reasons = [], []
             for _, r in validated_df.iterrows():
                 ok, reason = _is_row_clean(r, do_geocode)
@@ -385,11 +376,9 @@ def render_orders_input_section():
 
         err_rate_init = (len(error_pool_df) / max(1, total_uploaded)) * 100
         st.warning(
-            f"⚠️ Phát hiện **{len(error_pool_df)} / {total_uploaded} đơn hàng ({err_rate_init:.1f}%)** bị lỗi dữ liệu hoặc không tìm thấy tọa độ ở lần quét 1. "
-            f"Các đơn này đã được gom riêng vào Pool lỗi dưới đây để không làm gián đoạn quá trình phân tuyến."
+            f"⚠️ Phát hiện **{len(error_pool_df)} / {total_uploaded} đơn hàng ({err_rate_init:.1f}%)** bị lỗi dữ liệu hoặc không tìm thấy tọa độ ở lần quét 1."
         )
 
-        # Nút kích hoạt làm sạch lần 2 (Deep Clean)
         col_btn1, col_btn2 = st.columns([1.5, 2])
         auto_fill_wt = col_btn2.checkbox(
             "⚖️ Tự ước tính khối lượng tối thiểu theo Loại hàng nếu bị trống (vd: Mỹ phẩm 0.3kg, Thời trang 0.5kg...)",
@@ -406,15 +395,12 @@ def render_orders_input_section():
             for idx, r in error_pool_df.iterrows():
                 rec_dict = r.to_dict()
 
-                # 1. Phục hồi khối lượng & thể tích nếu bị trống (chế độ Bưu cục / 3PL)
                 if not use_product_master and auto_fill_wt:
                     if parse_num(rec_dict.get("TOTAL_WEIGHT_KG")) <= 0:
-                        est_wt = _estimate_missing_weight(rec_dict.get("PRODUCT_ID"))
-                        rec_dict["TOTAL_WEIGHT_KG"] = est_wt
+                        rec_dict["TOTAL_WEIGHT_KG"] = _estimate_missing_weight(rec_dict.get("PRODUCT_ID"))
                     if parse_num(rec_dict.get("TOTAL_VOLUME_M3")) <= 0 and parse_num(rec_dict.get("TOTAL_WEIGHT_KG")) > 0:
                         rec_dict["TOTAL_VOLUME_M3"] = round(parse_num(rec_dict["TOTAL_WEIGHT_KG"]) / density_kg_per_m3, 4)
 
-                # 2. Làm sạch địa chỉ chuyên sâu lần 2 (bỏ ngõ/ngách, ngoặc đơn, chuẩn hóa Phường/Quận) & Geocode lại
                 raw_addr = rec_dict.get("LOCATION_RAW") or rec_dict.get("LOCATION") or ""
                 deep_addr = _deep_clean_address(raw_addr)
                 if deep_addr:
@@ -430,7 +416,6 @@ def render_orders_input_section():
                         rec_dict["LNG"] = res2["lng"]
                         rec_dict["TRẠNG_THÁI_GEOCODE"] = f"Lần 2: {res2['status']}"
 
-                # 3. Kiểm tra lại quy tắc sau khi làm sạch lần 2
                 check_df = validate_id_and_rules(pd.DataFrame([rec_dict]), "ORDER_ID", _get_validator(use_product_master))
                 row_checked = check_df.iloc[0]
                 ok2, reason2 = _is_row_clean(row_checked, do_geocode)
@@ -448,7 +433,6 @@ def render_orders_input_section():
             stat2.empty()
             prog2.empty()
 
-            # Sáp nhập các đơn đã cứu thành công vào bảng chính ord_final_df
             if recovered_rows:
                 rec_df = pd.DataFrame(recovered_rows)
                 base_clean_df = st.session_state.get("ord_final_df", pd.DataFrame())
@@ -463,7 +447,6 @@ def render_orders_input_section():
             free_memory()
             st.rerun()
 
-        # Hiển thị tổng hợp & danh sách gọi điện xác nhận
         second_done = st.session_state.get("ord_second_pass_done", False)
         recovered_cnt = st.session_state.get("ord_recovered_count", 0)
         unrecoverable_cnt = len(error_pool_df)
@@ -478,13 +461,12 @@ def render_orders_input_section():
 
             st.error(
                 f"📞 **ĐỀ XUẤT GỌI LẠI XÁC NHẬN ({unrecoverable_pct:.2f}% tổng đơn — {unrecoverable_cnt} đơn không thể tự làm sạch):** "
-                f"Vui lòng chuyển danh sách số điện thoại dưới đây cho bộ phận CSKH / Bưu cục gọi xác nhận lại địa chỉ & thông tin kiện hàng với khách!"
+                f"Vui lòng chuyển danh sách số điện thoại dưới đây cho bộ phận CSKH / Bưu cục gọi xác nhận lại với khách!"
             )
 
-        # Bảng liệt kê chi tiết các đơn trong Pool Lỗi kèm SĐT để gọi lại
         call_cols = [
             "ORDER_ID", "CUSTOMER_ID", "CUSTOMER_NAME", "LOCATION_RAW",
-            "PRODUCT_ID", "TOTAL_WEIGHT_KG", "LÝ_DO_LỖI"
+            "PRODUCT_ID", "TOTAL_WEIGHT_KG", "SHIPPING_FEE", "COD_AMOUNT", "LÝ_DO_LỖI"
         ]
         avail_call_cols = [c for c in call_cols if c in error_pool_df.columns]
         call_list_df = error_pool_df[avail_call_cols].rename(columns={
@@ -494,12 +476,13 @@ def render_orders_input_section():
             "LOCATION_RAW":    "Địa Chỉ Gốc Bị Lỗi",
             "PRODUCT_ID":      "Loại Hàng / SP",
             "TOTAL_WEIGHT_KG": "Khối Lượng (kg)",
+            "SHIPPING_FEE":    "Phí Ship (VNĐ)",
+            "COD_AMOUNT":      "Tiền COD (VNĐ)",
             "LÝ_DO_LỖI":       "❌ Nguyên Nhân Lỗi"
         })
 
         st.dataframe(call_list_df, use_container_width=True, hide_index=True)
 
-        # Hiển thị nhanh chuỗi SĐT để copy-paste 1 lần cho tổng đài
         phones = [str(p).strip() for p in error_pool_df.get("CUSTOMER_ID", []) if str(p).strip()]
         if phones:
             st.code(", ".join(dict.fromkeys(phones)), language="text")
@@ -521,9 +504,10 @@ def render_orders_input_section():
         st.divider()
         st.markdown(f"### 📋 Danh Sách Đơn Hàng Sạch Sẵn Sàng Phân Tuyến ({len(st.session_state['ord_final_df']):,} đơn)")
         col_order = [
-            "ORDER_ID", "ORDER_DATE", "INBOUND_TIME", "SHIFT", "SERVICE_TYPE", "DELIVERY_NOTE",
-            "CUSTOMER_ID", "CUSTOMER_NAME", "TYPE", "LOCATION", "PRODUCT_ID", "QUANTITY",
-            "TOTAL_VOLUME_M3", "TOTAL_WEIGHT_KG", "LAT", "LNG", "TRẠNG_THÁI_GEOCODE", "KIỂM_TRA"
+            "ORDER_ID", "INBOUND_TIME", "SHIFT", "DELIVERY_NOTE",
+            "CUSTOMER_ID", "CUSTOMER_NAME", "LOCATION", "PRODUCT_ID", "QUANTITY",
+            "TOTAL_VOLUME_M3", "TOTAL_WEIGHT_KG", "SHIPPING_FEE", "COD_AMOUNT",
+            "LAT", "LNG", "TRẠNG_THÁI_GEOCODE", "KIỂM_TRA"
         ]
         avail_cols = [c for c in col_order if c in st.session_state["ord_final_df"].columns]
         edited_df = st.data_editor(
