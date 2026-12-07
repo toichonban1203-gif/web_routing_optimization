@@ -102,6 +102,38 @@ def _get_fc_charge_key(veh_id: str, shift_lbl: str, batch_lbl: str, cluster_lbl:
 # ============================================================================
 # 🧭 2. THUẬT TOÁN PHÂN CỤM K-MEANS & K-MEDOIDS
 # ============================================================================
+def _k_optimal(df_pool, df_veh, ready_map, wh_lat, wh_lng, speed_kmh, service_mins):
+    """K = min(ceil(max(K_capacity, K_time) * 1.1), số xe thực có)."""
+    k_cap = max(
+        df_pool["TOTAL_WEIGHT_KG"].sum() / df_veh["MAX_WEIGHT_KG"].mean(),
+        df_pool["TOTAL_VOLUME_M3"].sum() / df_veh["MAX_VOLUME_M3"].mean(),
+    )
+    # K_time: mỗi đơn hỏa tốc chiếm 1 xe từ lúc hàng sẵn sàng đến khi xe đi và về
+    events = []
+    for _, o in df_pool[df_pool["HOA_TOC"]].iterrows():
+        start = ready_map[o["BATCH"]]
+        km = math.hypot((o["LAT"] - wh_lat) * 111.0, (o["LNG"] - wh_lng) * 104.0) * 1.3
+        events += [(start, 1), (start + 2 * km / speed_kmh * 60 + service_mins, -1)]
+    k_time = running = 0
+    for _, step in sorted(events):
+        running += step
+        k_time = max(k_time, running)
+    k = max(1, min(math.ceil(max(k_cap, k_time) * 1.1), len(df_veh)))
+    return k, math.ceil(k_cap), k_time
+
+def _bearing_distance(df_sub, road_mat, wh_lat, wh_lng, angle_weight):
+    """Ma trận khoảng cách trộn đường bộ với góc phương vị nhìn từ kho (chia kiểu miếng bánh)."""
+    lat = df_sub["LAT"].to_numpy(dtype=np.float64)
+    lng = df_sub["LNG"].to_numpy(dtype=np.float64)
+    if road_mat is None:
+        road_mat = np.hypot((lat[:, None] - lat[None, :]) * 111.0, (lng[:, None] - lng[None, :]) * 104.0)
+    road = (road_mat + road_mat.T) / 2.0
+    road = road / max(road.max(), 1e-9)
+    theta = np.arctan2((lng - wh_lng) * math.cos(math.radians(wh_lat)), lat - wh_lat)
+    diff = np.abs(theta[:, None] - theta[None, :])
+    angle = np.minimum(diff, 2 * np.pi - diff) / np.pi
+    return (1 - angle_weight) * road + angle_weight * angle
+
 def _cluster_orders(
     df_sub: pd.DataFrame,
     n_clusters: int,
@@ -288,7 +320,23 @@ def _solve_vrp(
     routing.AddDimensionWithVehicleCapacity(time_cb, 0, avail_sec, True, "ShiftTime")
 
     for node_idx in range(num_wh, total_nodes):
-        routing.AddDisjunction([manager.NodeToIndex(node_idx)], 10_000_000_000)
+        o = ord_records[node_idx - num_wh]
+        urgent = bool(o.get("HOA_TOC", False))
+        # Bỏ đơn hỏa tốc bị phạt nặng gấp 10 lần đơn thường
+        routing.AddDisjunction([manager.NodeToIndex(node_idx)], 100_000_000_000 if urgent else 10_000_000_000)
+
+    time_dim = routing.GetDimensionOrDie("ShiftTime")
+    late_cost_per_sec = max(1, int(round(float(context_meta.get("URGENT_COST_MIN", 1000)) / 60.0)))
+    heavy_limit = float(context_meta.get("HEAVY_KG", 50.0))
+    big_min = float(context_meta.get("BIG_TRUCK_KG", 1000.0))
+    big_ids = [i for i, v in enumerate(veh_records) if float(v["MAX_WEIGHT_KG"]) >= big_min]
+    for i, o in enumerate(ord_records):
+        index = manager.NodeToIndex(num_wh + i)
+        if o.get("HOA_TOC", False):
+            # Đến càng muộn phạt càng nhiều -> hỏa tốc được đẩy lên đầu tuyến
+            time_dim.SetCumulVarSoftUpperBound(index, 0, late_cost_per_sec)
+        if float(o["TOTAL_WEIGHT_KG"]) > heavy_limit:
+            routing.VehicleVar(index).SetValues([-1] + big_ids)
 
     params = pywrapcp.DefaultRoutingSearchParameters()
     params.first_solution_strategy = routing_enums_pb2.FirstSolutionStrategy.PATH_CHEAPEST_ARC
@@ -357,6 +405,7 @@ def _solve_vrp(
                     "Kho LNG": float(wh["LNG"]),
                     "Thứ Tự": step,
                     "Mã Đơn": o["ORDER_ID"],
+                    "Hỏa Tốc": "⚡" if o.get("HOA_TOC") else "",
                     "Khách Hàng": o["CUSTOMER_NAME"],
                     "Địa Chỉ": o["LOCATION"],
                     "LAT": float(o["LAT"]),
@@ -455,8 +504,11 @@ def render_routing_engine_tab():
     df_ord = _sanitize_geo_df(
         st.session_state["ord_final_df"], "ORDER_ID",
         ["ORDER_ID", "CUSTOMER_NAME", "LOCATION", "SHIFT", "BATCH", "BATCH_WINDOW",
-         "TOTAL_WEIGHT_KG", "TOTAL_VOLUME_M3", "SHIPPING_FEE", "COD_AMOUNT", "LAT", "LNG"]
+         "TOTAL_WEIGHT_KG", "TOTAL_VOLUME_M3", "SHIPPING_FEE", "COD_AMOUNT", "LAT", "LNG", "HOA_TOC"]
     )
+    df_ord["HOA_TOC"] = df_ord["HOA_TOC"].fillna(False).astype(bool)
+    df_ord["TOTAL_WEIGHT_KG"] = to_float_series(df_ord["TOTAL_WEIGHT_KG"])
+    df_ord["TOTAL_VOLUME_M3"] = to_float_series(df_ord["TOTAL_VOLUME_M3"])
     veh_cols = ["ID_VEHICLE", "TRUCK", "MAX_WEIGHT_KG", "MAX_VOLUME_M3", "FIXED_COST", "VARIABLE_COST", "MAX_DISTANCE"]
     df_veh = st.session_state["fleet_final_df"].reindex(columns=veh_cols)
 
@@ -493,13 +545,13 @@ def render_routing_engine_tab():
     c1, c2, c3, c4 = st.columns([1.8, 1.5, 1.5, 1.5])
     cluster_method = c1.selectbox(
         "🧭 Thuật toán phân cụm trong mỗi mẻ:",
-        options=["K-Medoids (Theo đường bộ OSRM)", "K-Means (Theo tọa độ LAT/LNG)"],
+        options=["K-Medoids + Góc phương vị", "K-Means (Theo tọa độ LAT/LNG)"],
         index=0,
         key="m3_cluster_method"
     )
     cluster_mode = c2.selectbox(
         "🔢 Cách chia số cụm / mẻ:",
-        options=["Tự động đề xuất theo quy mô mẻ", "Cố định số cụm mỗi mẻ"],
+        options=["K tối ưu theo ca", "Cố định số cụm mỗi mẻ"],
         index=0,
         key="m3_cluster_mode"
     )
@@ -526,6 +578,11 @@ def render_routing_engine_tab():
 
     avg_speed = d3.number_input("🚀 Vận tốc TB (km/h):", min_value=10.0, max_value=80.0, value=default_speed, step=5.0, key="m3_speed")
     service_mins = d4.number_input("⏱️ Bốc/dỡ mỗi điểm (phút):", min_value=2.0, max_value=60.0, value=default_service, step=1.0, key="m3_srv")
+
+    e1, e2, e3 = st.columns(3)
+    angle_weight = e1.slider("🥧 Trọng số góc phương vị:", 0.0, 1.0, 0.6, 0.1, key="m3_angle_w")
+    urgent_cost = e2.number_input("⚡ Phạt hỏa tốc (đ/phút chờ):", min_value=60, value=1000, step=100, key="m3_urgent_cost")
+    big_truck_kg = e3.number_input("🚛 Xe lớn từ (kg):", min_value=50.0, value=1000.0, step=100.0, key="m3_big_kg")
 
     fixed_cost_mode = st.radio(
         "💰 Đơn vị tính Chi phí cố định (Fixed Cost) của mỗi xe:",
@@ -582,6 +639,12 @@ def render_routing_engine_tab():
                     batch_meta_list.append((depart_mins, b_id, b_win))
                 batch_meta_list.sort(key=lambda x: (x[0], str(x[1])))
 
+                k_shift, k_cap, k_time = _k_optimal(
+                    df_shift, df_veh, {b: d for d, b, _ in batch_meta_list},
+                    float(df_wh["LAT"].iloc[0]), float(df_wh["LNG"].iloc[0]), avg_speed, service_mins
+                )
+                st.caption(f"🧮 {shift_name}: K_capacity={k_cap}, K_time={k_time}, K_optimal={k_shift}")
+
                 shift_routes_cnt, shift_raw_km, shift_adj_km, shift_cost, shift_rev, shift_cod = 0, 0.0, 0.0, 0.0, 0.0, 0.0
                 shift_assigned_orders = 0
 
@@ -610,16 +673,24 @@ def render_routing_engine_tab():
                         k_clusters = min(int(fixed_k), n_batch_ord)
                     else:
                         min_k_safe = math.ceil(n_batch_ord / max(1, MAX_NODES_LIMIT - num_wh))
-                        k_clusters = max(min_k_safe, min(n_batch_ord, math.ceil(n_batch_ord / 20)))
+                        # Chia K của ca cho từng mẻ theo tỷ lệ số đơn
+                        k_batch = max(1, round(k_shift * n_batch_ord / len(df_shift)))
+                        k_clusters = max(min_k_safe, min(n_batch_ord, k_batch))
 
-                    eff_method = method_short if ord_sub_mat is not None else "K-Means"
-                    labels = _cluster_orders(df_batch, k_clusters, method=eff_method, ord_dist_mat=ord_sub_mat)
+                    eff_method = method_short
+                    mix_mat = None
+                    if eff_method == "K-Medoids":
+                        mix_mat = _bearing_distance(
+                            df_batch, ord_sub_mat, float(df_wh["LAT"].iloc[0]), float(df_wh["LNG"].iloc[0]), angle_weight
+                        )
+                    labels = _cluster_orders(df_batch, k_clusters, method=eff_method, ord_dist_mat=mix_mat)
                     df_batch["CLUSTER_ID"] = labels
 
                     batch_routes_cnt, batch_raw_km, batch_adj_km, batch_cost, batch_rev, batch_cod = 0, 0.0, 0.0, 0.0, 0.0, 0.0
                     batch_assigned_orders = 0
 
-                    for c_idx in sorted(df_batch["CLUSTER_ID"].unique()):
+                    urgent_per_cluster = df_batch.groupby("CLUSTER_ID")["HOA_TOC"].sum()
+                    for c_idx in urgent_per_cluster.sort_values(ascending=False).index:
                         ord_mask = np.where(df_batch["CLUSTER_ID"].to_numpy() == c_idx)[0]
                         df_cluster = df_batch.iloc[ord_mask].reset_index(drop=True)
                         cluster_name = f"Cụm {c_idx + 1} ({eff_method})"
@@ -648,7 +719,7 @@ def render_routing_engine_tab():
                             COD_AMOUNT=to_float_series(df_cluster["COD_AMOUNT"]),
                             LAT=pd.to_numeric(df_cluster["LAT"], errors="coerce"),
                             LNG=pd.to_numeric(df_cluster["LNG"], errors="coerce"),
-                        )[["ORDER_ID", "CUSTOMER_NAME", "LOCATION", "LAT", "LNG", "TOTAL_WEIGHT_KG", "TOTAL_VOLUME_M3", "SHIPPING_FEE", "COD_AMOUNT"]]
+                        )[["ORDER_ID", "CUSTOMER_NAME", "LOCATION", "LAT", "LNG", "TOTAL_WEIGHT_KG", "TOTAL_VOLUME_M3", "SHIPPING_FEE", "COD_AMOUNT", "HOA_TOC"]]
                         c_ord_tup = tuple(df_c_clean.to_dict("records"))
 
                         c_routes, c_stops = [], []
@@ -675,7 +746,10 @@ def render_routing_engine_tab():
                                 "SHIFT_END_MIN": shift_end_min,
                                 "SPEED_KMH": avg_speed,
                                 "SERVICE_MINS": service_mins,
-                                "PASS": pass_no
+                                "PASS": pass_no,
+                                "URGENT_COST_MIN": urgent_cost,
+                                "HEAVY_KG": st.session_state.get("heavy_limit_kg", 50.0),
+                                "BIG_TRUCK_KG": big_truck_kg
                             }
                             res_c = _solve_vrp(
                                 wh_tup, tuple(c_ord_tup[i] for i in pending), sorted_veh_tup,
