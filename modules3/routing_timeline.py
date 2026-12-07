@@ -208,7 +208,7 @@ def render_routing_map(routes, stops, key_suffix="default"):
     if "Kho LAT" in f_routes.columns and "Kho LNG" in f_routes.columns:
         wh_unique = f_routes[["Kho Xuất Phát", "Kho LAT", "Kho LNG"]].dropna().drop_duplicates()
         if not wh_unique.empty:
-            fig.add_trace(go.Scattermapbox(
+            fig.add_trace(go.Scattermap(
                 lat=wh_unique["Kho LAT"],
                 lon=wh_unique["Kho LNG"],
                 mode="markers+text",
@@ -261,7 +261,7 @@ def render_routing_map(routes, stops, key_suffix="default"):
             + "• Tổng COD thu hộ: <b>" + "{:,.0f}".format(float(r_row["Tổng Tiền COD (VNĐ)"])) + " đ</b>"
         )
 
-        fig.add_trace(go.Scattermapbox(
+        fig.add_trace(go.Scattermap(
             lat=[p[0] for p in path_pts],
             lon=[p[1] for p in path_pts],
             mode="lines",
@@ -295,7 +295,7 @@ def render_routing_map(routes, stops, key_suffix="default"):
             )
             hover_texts.append(h_item)
 
-        fig.add_trace(go.Scattermapbox(
+        fig.add_trace(go.Scattermap(
             lat=trip_stops["LAT"],
             lon=trip_stops["LNG"],
             mode="markers+text",
@@ -314,7 +314,7 @@ def render_routing_map(routes, stops, key_suffix="default"):
     center_lng = float(f_stops["LNG"].mean())
 
     fig.update_layout(
-        mapbox=dict(
+        map=dict(
             style="carto-positron",
             center=dict(lat=center_lat, lon=center_lng),
             zoom=11.5
