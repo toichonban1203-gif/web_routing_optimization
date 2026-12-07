@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import datetime as dt
 import math
+import zlib
 import numpy as np
 import pandas as pd
 import plotly.express as px
@@ -48,6 +49,9 @@ def _min_to_hhmm(mins: int) -> str:
     return f"{(m // 60) % 24:02d}:{m % 60:02d}"
 
 def _get_inbound_bounds(df: pd.DataFrame, fallback_ceiling_time: dt.time) -> tuple[int, int]:
+    """
+    Lấy mốc mở kho (đơn đầu tiên) và TRẦN THỜI GIAN NHẬP KHO (đơn cuối cùng của toàn bộ pool).
+    """
     ceiling_min = fallback_ceiling_time.hour * 60 + fallback_ceiling_time.minute
     valid_mins = [m for m in df["INBOUND_TIME"].apply(_hhmm_to_min) if m is not None and m <= ceiling_min]
     if valid_mins:
@@ -63,6 +67,10 @@ def _build_strict_inbound_schedule(
     num_batches: int,
     inb_ceiling_time: dt.time
 ) -> pd.DataFrame:
+    """
+    Chia N mẻ CHỈ NẰM TRONG GIỚI HẠN [Đơn đầu tiên -> Đơn cuối cùng của toàn bộ Pool].
+    Tuyệt đối không đẻ thêm ca chiều rỗng đơn.
+    """
     s_min, e_min = _get_inbound_bounds(df, inb_ceiling_time)
     span = max(num_batches, e_min - s_min)
     step = span / num_batches
@@ -80,6 +88,7 @@ def _build_strict_inbound_schedule(
     return pd.DataFrame(rows)
 
 def _assign_orders_within_inbound_bounds(df: pd.DataFrame, schedule_df: pd.DataFrame) -> pd.Series:
+    """Gom đơn vào đúng Mẻ theo giờ nhập kho INBOUND_TIME."""
     if schedule_df.empty:
         return pd.Series(["Mẻ 1"] * len(df), index=df.index)
 
@@ -117,6 +126,7 @@ def _assign_transport_shifts(
     afternoon_lbl: str,
     morning_ratio_pct: int
 ) -> pd.Series:
+    """Phân bổ CA GIAO HÀNG, không dựa vào giờ nhập kho hay mẻ."""
     assigned = pd.Series(index=df.index, dtype="object")
     undecided_indices = []
 
@@ -133,8 +143,9 @@ def _assign_transport_shifts(
 
     if undecided_indices:
         sub = df.loc[undecided_indices].copy()
-        sub["_inb_m"] = sub["INBOUND_TIME"].apply(lambda x: _hhmm_to_min(x) if _hhmm_to_min(x) is not None else 9999)
-        sub = sub.sort_values(["_inb_m", "ORDER_ID"])
+        # Thứ tự giả ngẫu nhiên nhưng cố định theo mã đơn (không theo giờ nhập kho)
+        sub["_key"] = sub["ORDER_ID"].astype(str).apply(lambda x: zlib.crc32(x.encode("utf-8")))
+        sub = sub.sort_values("_key")
 
         n_m_target = int(round(len(df) * (morning_ratio_pct / 100.0)))
         current_m = int((assigned == morning_lbl).sum())
@@ -173,7 +184,7 @@ def render_orders_solving_tab():
 
     needed_cols = [
         "ORDER_ID", "CUSTOMER_NAME", "LOCATION", "INBOUND_TIME", "SHIFT", "DELIVERY_NOTE",
-        "ID_PRODUCT", "QUANTITY", "TOTAL_VOLUME_M3", "TOTAL_WEIGHT_KG", "SHIPPING_FEE", "COD_AMOUNT"
+        "PRODUCT_ID", "QUANTITY", "TOTAL_VOLUME_M3", "TOTAL_WEIGHT_KG", "SHIPPING_FEE", "COD_AMOUNT"
     ]
     df_orders = st.session_state["ord_final_df"].reindex(columns=needed_cols)
     df_orders["TOTAL_VOLUME_M3"] = to_float_series(df_orders["TOTAL_VOLUME_M3"])
@@ -183,6 +194,9 @@ def render_orders_solving_tab():
     df_orders["QUANTITY"]        = np.maximum(1, np.trunc(to_float_series(df_orders["QUANTITY"]))).astype("int64")
     df_orders["PROVINCE"]        = df_orders["LOCATION"].apply(detect_province)
 
+    # ========================================================================
+    # 0. TÁCH BẠCH TRẦN NHẬP KHO & CA VẬN CHUYỂN
+    # ========================================================================
     st.markdown("### ⏰ 0. Thiết Lập Trần Nhập Kho & Ca Vận Chuyển")
 
     col_inb, col_tr = st.columns([1.2, 2.2])
@@ -218,6 +232,9 @@ def render_orders_solving_tab():
     }
     st.session_state["batch_buffer_mins"] = int(buffer_mins)
 
+    # ========================================================================
+    # 1. CHIA MẺ NHẬP KHO TRONG GIỚI HẠN POOL & PHÂN BỔ CA VẬN CHUYỂN
+    # ========================================================================
     st.divider()
     st.markdown("### 🗂️ 1. Chia Mẻ Nhập Kho (Trong Giới Hạn Pool) & Phân Bổ Ca Vận Chuyển")
 
@@ -293,6 +310,9 @@ def render_orders_solving_tab():
     else:
         df_orders["SHIFT"] = st.session_state["ord_final_df"]["SHIFT"]
 
+    # ========================================================================
+    # 2. TỔNG HỢP MẺ NHẬP KHO & MỐC SẴN SÀNG VẬN CHUYỂN (+15 PHÚT)
+    # ========================================================================
     st.markdown("#### 📦 Tổng Hợp Mẻ Nhập Kho & Mốc Sẵn Sàng Vận Chuyển")
 
     df_orders["_inb_min"] = df_orders["INBOUND_TIME"].apply(_hhmm_to_min)
@@ -341,6 +361,11 @@ def render_orders_solving_tab():
     batch_summary["MOC_XUAT_BEN_SAN_SANG"] = ready_str_list
 
     st.session_state["batch_ready_mins_map"] = ready_mins_map
+
+    late = df_orders[(df_orders["SHIFT"] == morning_lbl)
+                     & (df_orders["BATCH"].map(ready_mins_map) >= m_end.hour * 60 + m_end.minute)]
+    if not late.empty:
+        st.warning(f"⚠️ {len(late)} đơn chọn ca sáng nhưng hàng chỉ sẵn sàng khi ca sáng đã hết. Hãy chuyển các đơn này sang ca chiều.")
     st.session_state["ord_final_df"]["BATCH_WINDOW"] = st.session_state["ord_final_df"]["BATCH"].map(win_str_map)
 
     st.dataframe(
@@ -364,6 +389,9 @@ def render_orders_solving_tab():
         }
     )
 
+    # ========================================================================
+    # 3. BẢNG ĐIỀU PHỐI CHI TIẾT ĐƠN HÀNG
+    # ========================================================================
     st.divider()
     st.markdown("### 📋 2. Bảng Điều Phối Chi Tiết Đơn Hàng (Mẻ Nhập Kho & Ca Vận Chuyển)")
 
