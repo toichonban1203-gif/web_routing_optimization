@@ -3,26 +3,19 @@ import os
 import sys
 import streamlit as st
 
-# Đảm bảo Python luôn nhận diện đúng thư mục gốc của repo trên Streamlit Cloud
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-# Import từ thư mục modules (Master Data)
 from modules.utils_master import build_excel_bytes, clear_session_and_caches, free_memory, get_rss_mb
 from modules.fleet_master import render_fleet_input_section
 from modules.warehouse_master import render_warehouse_input_section
 from modules.product_master import render_product_input_section
 from modules.orders_master import render_orders_input_section
 
-# Import từ thư mục modules2 (Orders Solving & Pre-Routing)
 from modules2.orders_solving import render_orders_solving_tab
 from modules2.pre_routing import render_pre_routing_tab
 
-# Import từ thư mục modules3 (OSRM + OR-Tools Routing Engine)
 from modules3.routing_engine import render_routing_engine_tab
 
-# ============================================================================
-# ⚙️ CẤU HÌNH TRANG & METADATA HỆ THỐNG
-# ============================================================================
 st.set_page_config(
     page_title="Smart Logistics - Transportation Hub",
     page_icon="🚛",
@@ -37,9 +30,6 @@ MASTER_MODULES = [
     ("ord_final_df",   "🧾 4. Đơn hàng",   "DIM_ORDERS"),
 ]
 
-# ============================================================================
-# 🧭 SIDEBAR: GIÁM SÁT TIẾN ĐỘ & XUẤT FILE EXCEL TỔNG HỢP
-# ============================================================================
 def render_sidebar():
     with st.sidebar:
         st.title("🚛 Smart Logistics")
@@ -68,10 +58,9 @@ def render_sidebar():
         # 2. Trạng thái tham số định tuyến (modules2)
         st.markdown("### ⚙️ 2. Tham số Pre-Routing")
         pr_cfg = st.session_state.get("pre_routing_config")
-        tf_df = st.session_state.get("traffic_final_df")
         if pr_cfg:
-            tf_cnt = len(tf_df) if (tf_df is not None and not tf_df.empty) else 0
-            st.success(f"**Cấu hình vận tải**: Đã lưu ({tf_cnt} phường)")
+            spd_cnt = len(pr_cfg.get("fleet_speed_matrix", []))
+            st.success(f"**Cấu hình vận tải**: Đã lưu ({spd_cnt} xe)")
         else:
             st.info("**Cấu hình vận tải**: Chưa thiết lập")
 
@@ -93,7 +82,6 @@ def render_sidebar():
         st.progress(current_progress)
         st.divider()
 
-        # Nút xuất file Excel tổng hợp Master Data (chỉ xuất các bảng thực sự có dữ liệu)
         sheets = {
             sheet_name: st.session_state[state_key]
             for state_key, _, sheet_name in MASTER_MODULES
@@ -119,14 +107,11 @@ def render_sidebar():
             clear_session_and_caches()
             st.rerun()
 
-# ============================================================================
-# 🖥️ GIAO DIỆN CHÍNH (MAIN WORKSPACE)
-# ============================================================================
 def main():
     render_sidebar()
 
     st.title("🌐 Hệ Thống Quản Trị & Tối Ưu Vận Tải Thông Minh")
-    st.caption("Khai báo dữ liệu nền (Tab 1) ➔ Phân tích nhu cầu & cấu hình tắc đường (Tab 2) ➔ Chạy tối ưu định tuyến OSRM + OR-Tools (Tab 3).")
+    st.caption("Khai báo dữ liệu nền (Tab 1) ➔ Phân tích nhu cầu & vận tốc (Tab 2) ➔ Phân cụm Pie-Cake & Chạy tối ưu OR-Tools (Tab 3).")
 
     tab_input, tab_prerouting, tab_routing = st.tabs([
         "📥 Tab 1: Khai báo dữ liệu đầu vào",
@@ -134,7 +119,6 @@ def main():
         "🚛 Tab 3: Tối ưu định tuyến (OR-Tools)"
     ])
 
-    # TAB 1: GỘP TOÀN BỘ 4 BƯỚC MASTER DATA (từ modules)
     with tab_input:
         with st.expander("🚚 BƯỚC 1: KHAI BÁO HẠM ĐỘI XE (FLEET MASTER DATA)", expanded=True):
             render_fleet_input_section()
@@ -148,15 +132,13 @@ def main():
         with st.expander("🧾 BƯỚC 4: KHAI BÁO DANH SÁCH ĐƠN HÀNG (ORDERS MASTER DATA)", expanded=True):
             render_orders_input_section()
 
-    # TAB 2: PHÂN TÍCH ĐƠN HÀNG & CẤU HÌNH PRE-ROUTING (từ modules2)
     with tab_prerouting:
         with st.expander("📊 PHẦN 1: PHÂN TÍCH CƠ CẤU ĐƠN HÀNG (ORDERS SOLVING)", expanded=True):
             render_orders_solving_tab()
 
-        with st.expander("⚙️ PHẦN 2: QUY ĐỊNH VẬN TẢI, TẮC ĐƯỜNG & VẬN TỐC (PRE-ROUTING)", expanded=True):
+        with st.expander("⚙️ PHẦN 2: QUY ĐỊNH VẬN TẢI & VẬN TỐC CƠ SỞ (PRE-ROUTING)", expanded=True):
             render_pre_routing_tab()
 
-    # TAB 3: TỐI ƯU ĐỊNH TUYẾN OSRM + OR-TOOLS (từ modules3)
     with tab_routing:
         render_routing_engine_tab()
 
