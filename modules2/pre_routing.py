@@ -2,105 +2,11 @@
 import io
 import pandas as pd
 import streamlit as st
-from rapidfuzz import fuzz
-from modules.utils_master import (
-    IGNORE_COL, parse_num, validate_id_and_rules, extract_mapped_records, free_memory
-)
-
-DAYS_SPEC = [
-    ("T2", "Thứ 2", ["thứ 2", "thu 2", "t2", "mon"]),
-    ("T3", "Thứ 3", ["thứ 3", "thu 3", "t3", "tue"]),
-    ("T4", "Thứ 4", ["thứ 4", "thu 4", "t4", "wed"]),
-    ("T5", "Thứ 5", ["thứ 5", "thu 5", "t5", "thu"]),
-    ("T6", "Thứ 6", ["thứ 6", "thu 6", "t6", "fri"]),
-    ("T7", "Thứ 7", ["thứ 7", "thu 7", "t7", "sat"]),
-    ("CN", "Chủ Nhật", ["chủ nhật", "chu nhat", "cn", "sun", "thứ 8"])
-]
-SHIFTS_SPEC = [
-    ("CA1", "🌅 Khung GT 1 (Sớm)",     ["ca 1", "ca1", "ca sớm", "sớm", "early"]),
-    ("CA2", "☀️ Khung GT 2 (Trưa)",    ["ca 2", "ca2", "ca trưa", "trưa", "noon"]),
-    ("CA3", "🌤️ Khung GT 3 (Chiều)",   ["ca 3", "ca3", "ca chiều", "chiều", "afternoon"]),
-    ("CA4", "🌆 Khung GT 4 (Chập tối)", ["ca 4", "ca4", "ca chập tối", "chập tối", "tối", "evening"])
-]
-TIMELINE_COLS = [f"{d}_{s}" for d, _, _ in DAYS_SPEC for s, _, _ in SHIFTS_SPEC]
-
-BASE_TRAFFIC_FIELDS = {
-    "WARD": ["tên phường", "phường", "xã", "phường/xã", "ward", "commune", "địa bàn"],
-    "ZONE": ["area", "khu vực", "vùng", "zone", "loại khu vực", "phân vùng"]
-}
-ZONE_OPTIONS = ["🏙️ Đô thị lõi", "🛣️ Gần trục đường lớn", "🏘️ Đô thị vệ tinh", "🌾 Ngoại thành"]
+from modules.utils_master import parse_num, free_memory
 
 # ============================================================================
-# 🛠️ 1. HÀM XỬ LÝ MA TRẬN TẮC ĐƯỜNG & VẬN TỐC
+# 🛠️ 1. HÀM XỬ LÝ VẬN TỐC CƠ SỞ
 # ============================================================================
-def _parse_traffic_excel(uploaded_file) -> pd.DataFrame:
-    """Đọc file Excel ma trận ngang 2 tầng tiêu đề (Thứ × Ca) hoặc 1 tầng chuẩn."""
-    with pd.ExcelFile(uploaded_file) as xl:  # tự đóng file handle khi đọc xong
-        sheet = "DIM_AREA" if "DIM_AREA" in xl.sheet_names else xl.sheet_names[0]
-        preview = pd.read_excel(xl, sheet_name=sheet, header=None, nrows=3)
-        if len(preview) < 2:
-            return pd.read_excel(xl, sheet_name=sheet)
-
-        r0 = " ".join(preview.iloc[0].dropna().astype(str)).lower()
-        r1 = " ".join(preview.iloc[1].dropna().astype(str)).lower()
-        del preview
-        if not (("thứ" in r0 or "thu" in r0) and ("ca 1" in r1 or "ca 2" in r1)):
-            return pd.read_excel(xl, sheet_name=sheet)
-
-        raw = pd.read_excel(xl, sheet_name=sheet, header=None)
-    top_h = raw.iloc[0].ffill().fillna("").astype(str).str.strip()
-    sub_h = raw.iloc[1].fillna("").astype(str).str.strip()
-    body = raw.iloc[2:].reset_index(drop=True)  # reset_index đã tạo bản mới, không cần .copy() thêm
-    del raw
-
-    body.columns = [
-        (sub_h[i] or top_h[i] or f"COL_{i}")
-        if not any(k in top_h[i].lower() for k in ["thứ", "thu", "chủ nhật", "cn"])
-        else f"{top_h[i]} - {sub_h[i]}"
-        for i in range(len(sub_h))
-    ]
-    return body.dropna(how="all").reset_index(drop=True)
-
-def _normalize_zone(z_raw: str) -> str:
-    z = str(z_raw or "").lower()
-    if any(k in z for k in ["trục", "lớn", "quốc lộ", "vành đai"]):
-        return "🛣️ Gần trục đường lớn"
-    if any(k in z for k in ["vệ tinh", "đô thị mới"]):
-        return "🏘️ Đô thị vệ tinh"
-    if any(k in z for k in ["ngoại thành", "ngoại ô", "huyện"]):
-        return "🌾 Ngoại thành"
-    return "🏙️ Đô thị lõi"
-
-def _auto_match_timeline(columns) -> dict:
-    mapping = {}
-    for d_code, d_name, d_kws in DAYS_SPEC:
-        for s_code, _, s_kws in SHIFTS_SPEC:
-            t_key = f"{d_code}_{s_code}"
-            best_col, best_score = None, 0
-            for col in columns:
-                c_low = str(col).lower()
-                if c_low == t_key.lower():
-                    best_col = str(col)
-                    break
-                if any(dk in c_low for dk in d_kws) and any(sk in c_low for sk in s_kws):
-                    score = fuzz.token_set_ratio(c_low, f"{d_name} {s_code}".lower())
-                    if score > best_score:
-                        best_score, best_col = score, str(col)
-            mapping[t_key] = best_col
-    return mapping
-
-def _process_traffic_row(rec: dict) -> dict:
-    out = {
-        "WARD": str(rec.get("WARD") or "").strip(),
-        "ZONE": _normalize_zone(rec.get("ZONE"))
-    }
-    for col in TIMELINE_COLS:
-        out[col] = round(max(1.0, parse_num(rec.get(col)) or 1.0), 2)
-    return out
-
-def _validate_traffic_rules(row) -> list[str]:
-    return ["Có hệ số < 1.0"] if any(row.get(c, 0) < 1.0 for c in TIMELINE_COLS) else []
-
 def _suggest_zone_speeds(weight_kg: float) -> tuple:
     if weight_kg >= 2000:
         return (45.0, 35.0, 50.0, 55.0)
@@ -111,7 +17,7 @@ def _suggest_zone_speeds(weight_kg: float) -> tuple:
 @st.cache_data(max_entries=3, ttl=600, show_spinner=False)
 def _build_multiheader_excel(df: pd.DataFrame, multi_tuples: list, sheet_name: str) -> bytes:
     """Xuất file Excel tiêu đề 2 tầng trực tiếp trên RAM.
-    Có cache (tối đa 3 bản/10 phút): không ghi lại 28 cột × N phường sau mỗi lần rerun."""
+    Có cache (tối đa 3 bản/10 phút) để không ghi lại file sau mỗi lần rerun."""
     export_df = df.copy(deep=False)  # shallow copy: chỉ đổi nhãn cột, không nhân đôi dữ liệu
     export_df.columns = pd.MultiIndex.from_tuples(multi_tuples)
     with io.BytesIO() as buf:
@@ -120,11 +26,11 @@ def _build_multiheader_excel(df: pd.DataFrame, multi_tuples: list, sheet_name: s
         return buf.getvalue()
 
 # ============================================================================
-# 🖥️ 2. GIAO DIỆN PRE-ROUTING (ĐÃ TINH GỌN, KHÔNG KHUNG THỜI GIAN)
+# 🖥️ 2. GIAO DIỆN PRE-ROUTING (ĐÃ TINH GỌN)
 # ============================================================================
 def render_pre_routing_tab():
     st.header("⚙️ Quy Định Vận Tải & Tham Số Đầu Vào (Pre-Routing)")
-    st.caption("🛠️ *Thiết lập ràng buộc lấp đầy xe, ma trận hệ số tắc đường theo phường và vận tốc cơ sở theo khu vực.*")
+    st.caption("🛠️ *Thiết lập ràng buộc lấp đầy xe và vận tốc cơ sở theo khu vực.*")
     st.divider()
 
     # 1. Đặc thù hàng hóa (Cube Out / Weight Out)
@@ -137,146 +43,8 @@ def render_pre_routing_tab():
     )
     st.divider()
 
-    # 2. Ma trận hệ số tắc đường theo Phường (7 Ngày × 4 Khung)
-    st.markdown("### 🚦 2. Ma Trận Hệ Số Tắc Đường Theo Phường (7 Ngày × 4 Khung)")
-    st.caption("🚦 *Khung giao thông (GT) chỉ dùng để tính tắc đường, không phải ca giao hàng hay mẻ nhập kho.*")
-    st.caption("📍 *Mỗi phường là 1 hàng ngang, trải dài qua 28 cột từ Thứ 2 đến Chủ Nhật.*")
-
-    base_patterns = [[2.2, 1.6, 1.5, 1.8], [4.0, 2.8, 2.4, 3.2], [1.4, 1.15, 1.25, 1.5], [1.15, 1.05, 1.1, 1.2]]
-    seed_data = {
-        "WARD": ["Hoàn Kiếm", "Vĩnh Tuy", "Dương Nội", "Đông Anh"],
-        "ZONE": ["🏙️ Đô thị lõi", "🛣️ Gần trục đường lớn", "🏘️ Đô thị vệ tinh", "🌾 Ngoại thành"],
-    }
-    for d_idx, (d_code, _, _) in enumerate(DAYS_SPEC):
-        decay = 1.0 if d_idx == 0 else (0.85 if d_idx == 6 else 0.90)
-        for s_idx, (s_code, _, _) in enumerate(SHIFTS_SPEC):
-            seed_data[f"{d_code}_{s_code}"] = [round(max(1.0, base_patterns[w][s_idx] * decay), 2) for w in range(4)]
-
-    mode = st.radio(
-        "Phương thức nhập Ma trận tắc đường:",
-        ["📂 Upload file Excel/CSV/JSON", "✍️ Nhập trực tiếp (Data Editor)"],
-        horizontal=True,
-        key="traffic_input_mode"
-    )
-
-    raw_df = None
-    if mode == "✍️ Nhập trực tiếp (Data Editor)":
-        col_cfg = {
-            "WARD": st.column_config.TextColumn("📍 Tên Phường", required=True, pinned=True),
-            "ZONE": st.column_config.SelectboxColumn("🗺️ Khu vực", options=ZONE_OPTIONS, required=True, pinned=True),
-        }
-        for d_code, _, _ in DAYS_SPEC:
-            for s_code, _, _ in SHIFTS_SPEC:
-                col_cfg[f"{d_code}_{s_code}"] = st.column_config.NumberColumn(
-                    f"{d_code} | GT {s_code[-1]}", min_value=1.0, max_value=10.0, step=0.05, format="%.2f"
-                )
-        raw_df = st.data_editor(pd.DataFrame(seed_data), num_rows="dynamic", column_config=col_cfg, key="traffic_editor_horiz")
-    else:
-        uploaded = st.file_uploader("Chọn file ma trận tắc đường (xlsx, xls, csv, json)", type=["xlsx", "xls", "csv", "json"], key="traffic_upload_horiz")
-        if uploaded is not None:
-            try:
-                name = uploaded.name.lower()
-                raw_df = pd.read_csv(uploaded) if name.endswith(".csv") else (pd.read_json(uploaded) if name.endswith(".json") else _parse_traffic_excel(uploaded))
-                st.caption(f"📄 Tìm thấy `{len(raw_df)}` phường và `{len(raw_df.columns)}` cột dữ liệu.")
-            except Exception as e:
-                st.error(f"❌ Lỗi đọc file: {e}")
-
-    # Ánh xạ cột & Xử lý Ma trận tắc đường
-    if raw_df is not None and not raw_df.empty:
-        st.divider()
-        st.markdown("#### 🔍 Quét & Ánh Xạ Cột Ma Trận Ngang")
-        input_cols = [IGNORE_COL] + [str(c) for c in raw_df.columns]
-        chosen_base_map = {}
-
-        c_map1, c_map2 = st.columns(2)
-        for idx, (target, aliases) in enumerate(BASE_TRAFFIC_FIELDS.items()):
-            best_col, best_score = IGNORE_COL, 0
-            for col in raw_df.columns:
-                score = max(fuzz.token_set_ratio(str(col).lower(), a.lower()) for a in aliases + [target])
-                if score > best_score and score > 40:
-                    best_score, best_col = score, str(col)
-            with (c_map1 if idx == 0 else c_map2):
-                label = "📍 Cột Tên Phường (`WARD`):" if target == "WARD" else "🗺️ Cột Khu Vực (`ZONE / Area`):"
-                chosen_base_map[target] = st.selectbox(label, input_cols, index=input_cols.index(best_col), key=f"map_tf_base_{target}")
-
-        auto_tl = _auto_match_timeline(raw_df.columns)
-        matched_cnt = sum(1 for v in auto_tl.values() if v is not None)
-        st.caption(f"🎯 Tự động khớp **{matched_cnt}/28** cột (`Thứ 2 Ca 1` → `Chủ Nhật Ca 4`).")
-
-        with st.expander("🛠️ Kiểm tra / Tùy chỉnh chi tiết ánh xạ 28 cột", expanded=(matched_cnt < 28)):
-            chosen_tl_map = {}
-            for d_code, d_name, _ in DAYS_SPEC:
-                st.markdown(f"**📅 {d_name}**")
-                cols_ui = st.columns(4)
-                for s_idx, (s_code, s_label, _) in enumerate(SHIFTS_SPEC):
-                    t_key = f"{d_code}_{s_code}"
-                    det = auto_tl.get(t_key)
-                    with cols_ui[s_idx]:
-                        chosen_tl_map[t_key] = st.selectbox(s_label, input_cols, index=input_cols.index(det) if det in input_cols else 0, key=f"map_tl_{t_key}")
-
-        if st.button("🚀 Quét & Tổng Hợp Ma Trận Tắc Đường", type="primary", key="btn_process_traffic_horiz"):
-            # Cột không ánh xạ -> None -> _process_traffic_row tự đưa về hệ số mặc định 1.0
-            records = extract_mapped_records(raw_df, {**chosen_base_map, **chosen_tl_map})
-            rows = [_process_traffic_row(rec) for rec in records]
-            st.session_state["traffic_final_df"] = validate_id_and_rules(pd.DataFrame(rows), "WARD", _validate_traffic_rules)
-            del records, rows  # Giải phóng bản ghi trung gian
-            free_memory()
-
-    # Bảng kết quả Ma trận tắc đường & Nút tải Excel
-    edited_tf_df = pd.DataFrame()
-    clean_tf = None  # bản sạch (bỏ KIỂM_TRA, ZONE không emoji) dùng chung cho Excel & cấu hình
-    if "traffic_final_df" in st.session_state and not st.session_state["traffic_final_df"].empty:
-        df_tf = st.session_state["traffic_final_df"]
-        if any(c not in df_tf.columns for c in TIMELINE_COLS):
-            del st.session_state["traffic_final_df"]
-            st.rerun()
-
-        st.markdown("#### 📊 Bảng Tổng Hợp Ma Trận Tắc Đường Đã Chuẩn Hóa")
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric("📍 Tổng Số Phường", f"{len(df_tf)} phường")
-        k2.metric("🗺️ Nhóm Khu Vực", f"{df_tf['ZONE'].nunique()} khu vực")
-        k3.metric("🔥 Hệ Số Cao Nhất", f"{df_tf[TIMELINE_COLS].max().max():.2f}x")
-        k4.metric("⚖️ Hệ Số Trung Bình", f"{df_tf[TIMELINE_COLS].mean().mean():.2f}x")
-
-        zone_filter = st.multiselect("🔎 Lọc theo Khu vực:", ZONE_OPTIONS, default=ZONE_OPTIONS, key="filter_zone_tf")
-        df_view = df_tf[df_tf["ZONE"].isin(zone_filter)] if zone_filter else df_tf
-
-        disp_cfg = {
-            "WARD": st.column_config.TextColumn("📍 Tên Phường", pinned=True),
-            "ZONE": st.column_config.SelectboxColumn("🗺️ Khu Vực", options=ZONE_OPTIONS, pinned=True),
-            "KIỂM_TRA": st.column_config.TextColumn("🛡️ Trạng Thái")
-        }
-        for d_code, _, _ in DAYS_SPEC:
-            for s_code, _, _ in SHIFTS_SPEC:
-                disp_cfg[f"{d_code}_{s_code}"] = st.column_config.NumberColumn(f"{d_code} | GT {s_code[-1]}", format="%.2f")
-
-        edited_tf_df = st.data_editor(
-            df_view, num_rows="dynamic", use_container_width=True,
-            column_config=disp_cfg, column_order=["WARD", "ZONE", *TIMELINE_COLS, "KIỂM_TRA"],
-            key="traffic_final_editor_horiz"
-        )
-
-        # Xuất Excel DIM_TRAFFIC_FACTOR.xlsx trực tiếp trên RAM
-        clean_tf = edited_tf_df.drop(columns=["KIỂM_TRA"], errors="ignore")  # drop đã trả về bản mới
-        clean_tf["ZONE"] = clean_tf["ZONE"].str.replace(r"^[^\wÀ-ỹ]+\s*", "", regex=True)
-        # DataFrame phẳng (STT, WARD, ZONE, 28 cột) - thứ tự khớp với tf_tuples bên dưới
-        tf_export = clean_tf[["WARD", "ZONE", *TIMELINE_COLS]].reset_index(drop=True)
-        tf_export.insert(0, "STT", range(1, len(tf_export) + 1))
-        tf_tuples = [("", "STT"), ("", "Tên Phường"), ("", "Area")] + [(d_name, f"Ca {s_code[-1]}") for _, d_name, _ in DAYS_SPEC for s_code, _, _ in SHIFTS_SPEC]
-
-        st.download_button(
-            label="⬇️ Tải Ma Trận Tắc Đường Excel (DIM_TRAFFIC_FACTOR.xlsx)",
-            data=_build_multiheader_excel(tf_export, tf_tuples, "DIM_AREA"),
-            file_name="DIM_TRAFFIC_FACTOR.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            key="dl_dim_traffic_horiz"
-        )
-        del tf_export, df_view
-
-    st.divider()
-
-    # 3. Ma trận vận tốc cơ sở theo Loại xe × Khu vực
-    st.markdown("### 🏎️ 3. Ma Trận Vận Tốc Cơ Sở Theo Loại Xe & Khu Vực")
+    # 2. Ma trận vận tốc cơ sở theo Loại xe × Khu vực
+    st.markdown("### 🏎️ 2. Ma Trận Vận Tốc Cơ Sở Theo Loại Xe & Khu Vực")
     st.caption("🚚 *Đồng bộ danh sách xe từ Bước 1 (Fleet Master) — đơn vị: **km/h**.*")
 
     if "fleet_final_df" in st.session_state and not st.session_state["fleet_final_df"].empty:
@@ -337,16 +105,11 @@ def render_pre_routing_tab():
     )
 
     # Lưu cấu hình vào Session State
-    export_records = []
-    if clean_tf is not None and not clean_tf.empty:
-        export_records = clean_tf.to_dict(orient="records")
-
     st.session_state["pre_routing_config"] = {
         "constraint_mode": constraint_mode,
-        "traffic_matrix": export_records,
         "fleet_speed_matrix": edited_speed_df.to_dict(orient="records") if not edited_speed_df.empty else []
     }
-    st.success("✅ Toàn bộ cấu hình Pre-Routing, Ma trận tắc đường & Ma trận vận tốc theo khu vực đã được lưu!")
+    st.success("✅ Toàn bộ cấu hình Pre-Routing & Ma trận vận tốc theo khu vực đã được lưu!")
 
-    del pool_df, speed_rows, edited_speed_df, edited_tf_df, clean_tf, export_records
+    del pool_df, speed_rows, edited_speed_df
     free_memory()
