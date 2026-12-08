@@ -13,7 +13,11 @@ from modules3.routing_timeline import render_dispatch_timeline, render_routing_m
 OSRM_TABLE_URL = "http://router.project-osrm.org/table/v1/driving"
 MAX_NODES_LIMIT = 150
 OVERSIZED_WEIGHT_LIMIT_KG = 50.0
-FILL_PENALTY_DEFAULT = 500  # đ / kg sức chứa xe, tính cho MỖI tuyến được kích hoạt (ép gom tải, dồn đầy xe)
+SPEED_DIVISOR = 1.5  # vận tốc tính toán = vận tốc cơ sở / 1.5 (đã gồm ảnh hưởng tắc đường)
+# Ưu tiên lấp đầy tải trọng LUÔN BẬT: mỗi tuyến kích hoạt bị phạt = đ/kg × tải trọng tối đa của xe.
+# Mức này lớn hơn mọi chi phí km/cố định nên bộ giải luôn dùng ít xe nhất, dồn đầy từng xe trước, rồi mới tối ưu chi phí;
+# vẫn nhỏ hơn phạt bỏ đơn (1e10) nên không vì dồn tải mà rớt đơn.
+FILL_PRIORITY_PER_KG = 10_000
 
 GEO_COLS = ["Kho LAT", "Kho LNG", "LAT", "LNG", "Kho Tên"]
 ORD_NUM_COLS = ["TOTAL_WEIGHT_KG", "TOTAL_VOLUME_M3", "SHIPPING_FEE", "COD_AMOUNT"]
@@ -31,16 +35,6 @@ def _sanitize_geo_df(df: pd.DataFrame, id_col: str, keep_cols: list) -> pd.DataF
     clean = clean[clean["LAT"].between(8.0, 24.5) & clean["LNG"].between(102.0, 110.0)]
     clean[id_col] = clean[id_col].astype(str).str.strip()
     return clean[clean[id_col] != ""].drop_duplicates(subset=[id_col]).reset_index(drop=True)
-
-
-def _match_node_traffic_factor(location_str: str, ward_factors: list) -> float:
-    if not ward_factors or not location_str:
-        return 1.0
-    loc_low = str(location_str).lower()
-    for ward, val in ward_factors:
-        if ward and ward in loc_low:
-            return val
-    return round(sum(v for _, v in ward_factors) / len(ward_factors), 2)
 
 
 def _get_shift_order(shift_name: str) -> int:
@@ -237,21 +231,20 @@ def fetch_osrm_matrix_cached(coords_tuple: tuple, chunk_size: int = 45) -> np.nd
     return dist_km
 
 
-def _solve_vrp(wh_records, ord_records, veh_records, raw_dist_km, adj_dist_km, time_limit_sec,
+def _solve_vrp(wh_records, ord_records, veh_records, dist_km, time_limit_sec,
                ctx: dict, veh_free_min_map: dict, veh_fc_charged_set: set) -> dict:
     num_wh, num_ord, num_veh = len(wh_records), len(ord_records), len(veh_records)
     total_nodes = num_wh + num_ord
-    raw_dist_km = np.asarray(raw_dist_km, dtype=np.float64)
-    adj_dist_km = np.asarray(adj_dist_km, dtype=np.float64)
+    dist_km = np.asarray(dist_km, dtype=np.float64)
 
     shift_lbl, batch_lbl = ctx.get("SHIFT", ""), ctx.get("BATCH", "")
     window_lbl, cluster_lbl = ctx.get("BATCH_WINDOW", ""), ctx.get("CLUSTER", "")
     fc_mode = ctx.get("FC_MODE", "Ngày")
     depart_min = float(ctx.get("DEPART_MIN", 375.0))
     shift_end_min = float(ctx.get("SHIFT_END_MIN", 1080.0))
-    speed = max(10.0, float(ctx.get("SPEED_KMH", 35.0)))
+    speed = max(5.0, float(ctx.get("SPEED_KMH", 35.0 / SPEED_DIVISOR)))
     service = max(2.0, float(ctx.get("SERVICE_MINS", 15.0)))
-    fill_pen = max(0.0, float(ctx.get("FILL_PENALTY", 0.0)))
+    fill_pen = FILL_PRIORITY_PER_KG
 
     starts = [v % num_wh for v in range(num_veh)]
     manager = pywrapcp.RoutingIndexManager(total_nodes, num_veh, starts, starts)
@@ -275,7 +268,7 @@ def _solve_vrp(wh_records, ord_records, veh_records, raw_dist_km, adj_dist_km, t
         fc = 0.0 if key in veh_fc_charged_set else max(0.0, float(veh["FIXED_COST"]))
         eff_fc.append(fc)
         if vc not in cost_cb:
-            cost_cb[vc] = transit(np.rint(adj_dist_km * vc))
+            cost_cb[vc] = transit(np.rint(dist_km * vc))
         routing.SetArcCostEvaluatorOfVehicle(cost_cb[vc], v_idx)
         # Tổng tải cố định nên Σ(sức chứa xe được dùng) càng nhỏ ⇔ tỉ lệ lấp đầy càng cao.
         routing.SetFixedCostOfVehicle(int(round(fc + fill_pen * float(veh["MAX_WEIGHT_KG"]))), v_idx)
@@ -289,12 +282,12 @@ def _solve_vrp(wh_records, ord_records, veh_records, raw_dist_km, adj_dist_km, t
                  [max(1, int(round(float(v["MAX_VOLUME_M3"]) * 10000))) for v in veh_records])
 
     routing.AddDimensionWithVehicleCapacity(
-        transit(np.rint(raw_dist_km * 1000)), 0,
+        transit(np.rint(dist_km * 1000)), 0,
         [max(1000, int(round((float(v["MAX_DISTANCE"]) or 150.0) * 1000))) for v in veh_records],
         True, "DistLimit")
 
     # Mỗi xe phải giao xong và VỀ KHO trước giờ hết ca
-    sec_mat = np.ceil(adj_dist_km / speed * 3600.0)
+    sec_mat = np.ceil(dist_km / speed * 3600.0)
     sec_mat[num_wh:, :] += math.ceil(service * 60)
     avail_sec = [
         max(0, int((shift_end_min - max(depart_min, float(veh_free_min_map.get(v["ID_VEHICLE"], 0.0)))) * 60))
@@ -336,7 +329,7 @@ def _solve_vrp(wh_records, ord_records, veh_records, raw_dist_km, adj_dist_km, t
             "Cụm Địa Lý": cluster_lbl, "Mã Xe": vid, "Loại Xe": veh["TRUCK"],
         }
         wh_geo = {"Kho LAT": float(wh["LAT"]), "Kho LNG": float(wh["LNG"])}
-        nodes, raw_km, adj_km, load_w, load_v, rev, cod, step = [], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0
+        nodes, km, load_w, load_v, rev, cod, step = [], 0.0, 0.0, 0.0, 0.0, 0.0, 0
 
         t = max(depart_min, float(veh_free_min_map.get(vid, depart_min)))
         depart_str = _fmt_minutes(t)
@@ -345,9 +338,8 @@ def _solve_vrp(wh_records, ord_records, veh_records, raw_dist_km, adj_dist_km, t
             node = manager.IndexToNode(index)
             nxt = solution.Value(routing.NextVar(index))
             nxt_node = manager.IndexToNode(nxt)
-            raw_km += float(raw_dist_km[node, nxt_node])
-            seg_adj = float(adj_dist_km[node, nxt_node])
-            adj_km += seg_adj
+            seg = float(dist_km[node, nxt_node])
+            km += seg
 
             if node < num_wh:
                 nodes.append(f"🏭 {wh['ID_WAREHOUSE']}")
@@ -371,7 +363,7 @@ def _solve_vrp(wh_records, ord_records, veh_records, raw_dist_km, adj_dist_km, t
                 })
                 t += service
 
-            t += seg_adj / speed * 60.0
+            t += seg / speed * 60.0
             index = nxt
 
         veh_free_min_map[vid] = t + 10.0
@@ -380,7 +372,7 @@ def _solve_vrp(wh_records, ord_records, veh_records, raw_dist_km, adj_dist_km, t
         if fc > 0 and fc_key:
             veh_fc_charged_set.add(fc_key)
 
-        var_cost = adj_km * float(veh["VARIABLE_COST"])
+        var_cost = km * float(veh["VARIABLE_COST"])
         cap_w, cap_v = float(veh["MAX_WEIGHT_KG"]), float(veh["MAX_VOLUME_M3"])
         nodes.append(f"🏭 {wh['ID_WAREHOUSE']}")
         routes.append({
@@ -388,8 +380,7 @@ def _solve_vrp(wh_records, ord_records, veh_records, raw_dist_km, adj_dist_km, t
             "Kho Xuất Phát": wh["NAME"], **wh_geo,
             "Giờ Xuất Phát": depart_str, "Giờ Về Kho": _fmt_minutes(t),
             "Số Điểm": step, "Lộ Trình": " ➔ ".join(nodes),
-            "Quãng Đường OSRM (km)": round(raw_km, 2),
-            "Quãng Đường Quy Đổi K_ij (km)": round(adj_km, 2),
+            "Quãng Đường OSRM (km)": round(km, 2),
             "Tổng Tải (kg)": round(load_w, 1),
             "Tải Trọng Xe (kg)": f"{load_w:,.1f} / {cap_w:,.0f}",
             "Sức Chứa Xe (kg)": cap_w,
@@ -409,7 +400,7 @@ def _solve_vrp(wh_records, ord_records, veh_records, raw_dist_km, adj_dist_km, t
     return {"ok": True, "routes": routes, "stops": stops, "unassigned": unassigned}
 
 
-def _solve_cluster(c_ord, c_raw, c_adj, wh_tup, veh_tup, ctx, time_limit, veh_free_min_map, veh_fc_charged_set):
+def _solve_cluster(c_ord, c_dist, wh_tup, veh_tup, ctx, time_limit, veh_free_min_map, veh_fc_charged_set):
     """Giải 1 cụm nhiều lượt: đơn chưa xếp được quay lại giải tiếp với xe còn rảnh."""
     num_wh = len(wh_tup)
     pending, routes, stops, pass_no = list(range(len(c_ord))), [], [], 0
@@ -422,7 +413,7 @@ def _solve_cluster(c_ord, c_raw, c_adj, wh_tup, veh_tup, ctx, time_limit, veh_fr
         )))
         res = _solve_vrp(
             wh_tup, tuple(c_ord[i] for i in pending), ordered_veh,
-            c_raw[np.ix_(nodes, nodes)], c_adj[np.ix_(nodes, nodes)],
+            c_dist[np.ix_(nodes, nodes)],
             time_limit, {**ctx, "PASS": pass_no}, veh_free_min_map, veh_fc_charged_set,
         )
         if not res.get("routes"):
@@ -543,24 +534,17 @@ def _render_config(pr_cfg: dict) -> dict:
                               disabled=(cluster_mode != "Cố định số cụm mỗi mẻ"), key="m3_fixed_k")
     time_limit = c4.number_input("⏱️ Thời gian giải / cụm (giây):", min_value=1, max_value=30, value=2, step=1, key="m3_tlim")
 
-    d1, d2, d2b, d3, d4 = st.columns(5)
-    day = d1.selectbox("📅 Ngày mô phỏng tắc đường:", ["T2", "T3", "T4", "T5", "T6", "T7", "CN"], key="m3_day")
-    tf_am = d2.selectbox("🚦 Khung GT cho ca sáng:", ["CA1", "CA2", "CA3", "CA4"], index=0, key="m3_tf_am")
-    tf_pm = d2b.selectbox("🚦 Khung GT cho ca chiều:", ["CA1", "CA2", "CA3", "CA4"], index=2, key="m3_tf_pm")
-    speed = d3.number_input("🚀 Vận tốc TB (km/h):", min_value=10.0, max_value=80.0,
-                            value=float(pr_cfg.get("avg_speed_kmh", 35.0) or 35.0), step=5.0, key="m3_speed")
-    service = d4.number_input("⏱️ Bốc/dỡ mỗi điểm (phút):", min_value=2.0, max_value=60.0,
+    d1, d2 = st.columns(2)
+    base_speed = d1.number_input("🚀 Vận tốc cơ sở (km/h):", min_value=10.0, max_value=80.0,
+                                 value=float(pr_cfg.get("avg_speed_kmh", 35.0) or 35.0), step=5.0, key="m3_speed")
+    service = d2.number_input("⏱️ Bốc/dỡ mỗi điểm (phút):", min_value=2.0, max_value=60.0,
                               value=float(pr_cfg.get("service_time_mins", 10.0) or 10.0), step=1.0, key="m3_srv")
+    speed = base_speed / SPEED_DIVISOR
+    d1.caption(f"➗ Vận tốc tính toán = cơ sở / {SPEED_DIVISOR:g} = **{speed:.1f} km/h**")
 
-    e1, e2, e3 = st.columns(3)
+    e1, e2 = st.columns(2)
     angle_w = e1.slider("🥧 Trọng số góc phương vị:", 0.0, 1.0, 0.6, 0.1, key="m3_angle_w")
     urgent_cost = e2.number_input("⚡ Phạt hỏa tốc (đ/phút chờ):", min_value=60, value=1000, step=100, key="m3_urgent_cost")
-    fill_w = e3.number_input(
-        "📦 Ưu tiên lấp đầy tải xe (đ/kg sức chứa / tuyến):", min_value=0, value=FILL_PENALTY_DEFAULT, step=100,
-        key="m3_fill_w",
-        help="Mỗi tuyến được kích hoạt bị phạt = giá trị này × tải trọng tối đa của xe. Càng cao, solver càng gom đơn "
-             "để dùng ít xe hơn và dồn đầy từng xe (0 = tắt).",
-    )
 
     fc_mode = st.radio(
         "💰 Đơn vị tính Chi phí cố định (Fixed Cost) của mỗi xe:",
@@ -572,12 +556,12 @@ def _render_config(pr_cfg: dict) -> dict:
     return {
         "method": "K-Medoids" if "K-Medoids" in method else "K-Means",
         "cluster_mode": cluster_mode, "fixed_k": fixed_k, "time_limit": int(time_limit),
-        "day": day, "tf_am": tf_am, "tf_pm": tf_pm, "speed": speed, "service": service,
-        "angle_w": angle_w, "urgent_cost": urgent_cost, "fill_w": float(fill_w), "fc_mode": fc_mode,
+        "speed": speed, "service": service,
+        "angle_w": angle_w, "urgent_cost": urgent_cost, "fc_mode": fc_mode,
     }
 
 
-def _run_routing(df_wh, df_ord, df_veh, df_big, unique_shifts, cfg, pr_cfg):
+def _run_routing(df_wh, df_ord, df_veh, df_big, unique_shifts, cfg):
     progress, status = st.progress(0.0), st.empty()
     try:
         num_wh = len(df_wh)
@@ -585,7 +569,6 @@ def _run_routing(df_wh, df_ord, df_veh, df_big, unique_shifts, cfg, pr_cfg):
         veh_tup = tuple(df_veh.to_dict("records"))
         wh_lat, wh_lng = float(df_wh["LAT"].iloc[0]), float(df_wh["LNG"].iloc[0])
         mean_w, mean_v = df_veh["MAX_WEIGHT_KG"].mean(), df_veh["MAX_VOLUME_M3"].mean()
-        traffic_raw = pr_cfg.get("traffic_matrix", [])
 
         wh_nodes = df_wh[["ID_WAREHOUSE", "LOCATION", "LAT", "LNG"]].rename(columns={"ID_WAREHOUSE": "NODE_ID"})
 
@@ -606,10 +589,6 @@ def _run_routing(df_wh, df_ord, df_veh, df_big, unique_shifts, cfg, pr_cfg):
         for shift_name in unique_shifts:
             df_shift = df_ord[df_ord["SHIFT"] == shift_name]
             shift_start, shift_end = _shift_window(shift_name)
-            time_col = f"{cfg['day']}_{cfg['tf_pm'] if _get_shift_order(shift_name) == 2 else cfg['tf_am']}"
-            ward_factors = [
-                (str(r.get("WARD", "")).strip().lower(), max(1.0, float(r.get(time_col, 1.0)))) for r in traffic_raw
-            ]
             for vid in veh_free_min_map:
                 veh_free_min_map[vid] = max(veh_free_min_map[vid], float(shift_start))
 
@@ -645,7 +624,7 @@ def _run_routing(df_wh, df_ord, df_veh, df_big, unique_shifts, cfg, pr_cfg):
                 ctx = {
                     "SHIFT": shift_name, "BATCH": batch_id, "BATCH_WINDOW": batch_win, "FC_MODE": cfg["fc_mode"],
                     "DEPART_MIN": depart, "SHIFT_END_MIN": shift_end, "SPEED_KMH": cfg["speed"],
-                    "SERVICE_MINS": cfg["service"], "URGENT_COST_MIN": cfg["urgent_cost"], "FILL_PENALTY": cfg["fill_w"],
+                    "SERVICE_MINS": cfg["service"], "URGENT_COST_MIN": cfg["urgent_cost"],
                 }
 
                 b_routes, b_left = [], 0
@@ -661,12 +640,9 @@ def _run_routing(df_wh, df_ord, df_veh, df_big, unique_shifts, cfg, pr_cfg):
                         c_raw = raw_mat[np.ix_(keep, keep)]
                     else:
                         c_raw = osrm(c_nodes)
-                    k_arr = np.asarray([_match_node_traffic_factor(loc, ward_factors) for loc in c_nodes["LOCATION"]], dtype=np.float64)
-                    c_adj = np.round(c_raw * ((k_arr[:, None] + k_arr[None, :]) / 2.0), 3)
-                    np.fill_diagonal(c_adj, 0.0)
 
                     c_routes, c_stops, c_unassigned = _solve_cluster(
-                        df_cluster[ORD_SOLVE_COLS].to_dict("records"), c_raw, c_adj, wh_tup, veh_tup,
+                        df_cluster[ORD_SOLVE_COLS].to_dict("records"), c_raw, wh_tup, veh_tup,
                         {**ctx, "CLUSTER": cluster_name}, cfg["time_limit"], veh_free_min_map, veh_fc_charged_set,
                     )
                     all_routes += c_routes
@@ -811,7 +787,7 @@ def render_routing_engine_tab():
 
     if st.button("🚀 Chạy Phân Tuyến (Ca Giao ➔ Mẻ ➔ Cụm)", type="primary", use_container_width=True):
         try:
-            _run_routing(df_wh, df_ord, df_veh, df_big, unique_shifts, cfg, pr_cfg)
+            _run_routing(df_wh, df_ord, df_veh, df_big, unique_shifts, cfg)
         except requests.exceptions.RequestException as net_err:
             st.error(f"🌐 Lỗi kết nối tới máy chủ OSRM (vui lòng thử lại sau vài giây): {net_err}")
             return
