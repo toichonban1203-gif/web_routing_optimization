@@ -4,33 +4,26 @@ import pandas as pd
 import streamlit as st
 from modules.utils_master import parse_num, free_memory
 
-# ============================================================================
-# 🛠️ 1. HÀM XỬ LÝ VẬN TỐC CƠ SỞ
-# ============================================================================
 def _suggest_zone_speeds(weight_kg: float) -> tuple:
     if weight_kg >= 2000:
         return (45.0, 35.0, 50.0, 55.0)
     if weight_kg >= 500:
         return (40.0, 30.0, 45.0, 50.0)
-    return (30.0, 25.0, 35.0, 40.0)
+    # Xe máy / Xe van nhỏ
+    return (32.0, 28.0, 38.0, 42.0)
 
 @st.cache_data(max_entries=3, ttl=600, show_spinner=False)
 def _build_multiheader_excel(df: pd.DataFrame, multi_tuples: list, sheet_name: str) -> bytes:
-    """Xuất file Excel tiêu đề 2 tầng trực tiếp trên RAM.
-    Có cache (tối đa 3 bản/10 phút) để không ghi lại file sau mỗi lần rerun."""
-    export_df = df.copy(deep=False)  # shallow copy: chỉ đổi nhãn cột, không nhân đôi dữ liệu
+    export_df = df.copy(deep=False)
     export_df.columns = pd.MultiIndex.from_tuples(multi_tuples)
     with io.BytesIO() as buf:
         with pd.ExcelWriter(buf, engine="openpyxl") as writer:
             export_df.to_excel(writer, sheet_name=sheet_name)
         return buf.getvalue()
 
-# ============================================================================
-# 🖥️ 2. GIAO DIỆN PRE-ROUTING (ĐÃ TINH GỌN)
-# ============================================================================
 def render_pre_routing_tab():
-    st.header("⚙️ Quy Định Vận Tải & Tham Số Đầu Vào (Pre-Routing)")
-    st.caption("🛠️ *Thiết lập ràng buộc lấp đầy xe và vận tốc cơ sở theo khu vực.*")
+    st.header("⚙️ Quy Định Vận Tải & Vận Tốc Cơ Sở (Pre-Routing)")
+    st.caption("🛠️ *Thiết lập ràng buộc lấp đầy phương tiện và ma trận vận tốc cơ sở theo loại xe (hệ số tắc đường đã được thay bằng hệ số chia vận tốc theo ngày trong tuần ở Tab 3).*")
     st.divider()
 
     # 1. Đặc thù hàng hóa (Cube Out / Weight Out)
@@ -48,15 +41,15 @@ def render_pre_routing_tab():
     st.caption("🚚 *Đồng bộ danh sách xe từ Bước 1 (Fleet Master) — đơn vị: **km/h**.*")
 
     if "fleet_final_df" in st.session_state and not st.session_state["fleet_final_df"].empty:
-        pool_df = st.session_state["fleet_final_df"].reindex(columns=["ID_VEHICLE", "TRUCK", "MAX_WEIGHT_KG", "MAX_VOLUME_M3"])  # chỉ 4 cột cần
+        pool_df = st.session_state["fleet_final_df"].reindex(columns=["ID_VEHICLE", "TRUCK", "MAX_WEIGHT_KG", "MAX_VOLUME_M3"])
         st.success(f"✅ Đã đồng bộ **{len(pool_df)} xe** từ hạm đội xe Bước 1.")
     else:
         st.warning("⚠️ Chưa có dữ liệu hạm đội xe từ Bước 1. Đang dùng danh sách xe mẫu.")
         pool_df = pd.DataFrame({
-            "ID_VEHICLE":    ["VH02", "VH03", "VH05", "VH09"],
-            "TRUCK":         ["Xe 3 Tấn", "Xe 2.5 Tấn", "Xe 800 Kg", "Xe Van 100 Kg"],
-            "MAX_WEIGHT_KG": [3000.0, 2500.0, 800.0, 100.0],
-            "MAX_VOLUME_M3": [20.0, 15.0, 5.0, 1.0]
+            "ID_VEHICLE":    ["XM01", "XM02", "VAN01"],
+            "TRUCK":         ["Xe Máy Giao Hàng", "Xe Máy Giao Hàng", "Xe Van 500 Kg"],
+            "MAX_WEIGHT_KG": [80.0, 80.0, 500.0],
+            "MAX_VOLUME_M3": [0.35, 0.35, 2.5]
         })
 
     speed_rows = []
@@ -67,7 +60,7 @@ def render_pre_routing_tab():
         w_kg, v_m3 = parse_num(row.get("MAX_WEIGHT_KG")), parse_num(row.get("MAX_VOLUME_M3"))
         s_core, s_art, s_sat, s_sub = _suggest_zone_speeds(w_kg)
         speed_rows.append({
-            "ID_VEHICLE": vid, "TRUCK": str(row.get("TRUCK") or "Xe tải tiêu chuẩn").strip(),
+            "ID_VEHICLE": vid, "TRUCK": str(row.get("TRUCK") or "Xe máy").strip(),
             "MAX_WEIGHT_KG": w_kg, "MAX_VOLUME_M3": v_m3,
             "SPD_CORE": s_core, "SPD_ARTERIAL": s_art, "SPD_SATELLITE": s_sat, "SPD_SUBURBAN": s_sub
         })
@@ -81,7 +74,7 @@ def render_pre_routing_tab():
             "ID_VEHICLE":    st.column_config.TextColumn("🆔 Mã Xe", pinned=True),
             "TRUCK":         st.column_config.TextColumn("🚚 Loại Xe", pinned=True),
             "MAX_WEIGHT_KG": st.column_config.NumberColumn("⚖️ Trọng Tải (kg)", format="%.0f"),
-            "MAX_VOLUME_M3": st.column_config.NumberColumn("📦 Thể Tích (m³)", format="%.1f"),
+            "MAX_VOLUME_M3": st.column_config.NumberColumn("📦 Thể Tích (m³)", format="%.2f"),
             "SPD_CORE":      st.column_config.NumberColumn("🏙️ Đô thị lõi (km/h)", min_value=5.0, max_value=120.0, step=1.0, format="%.0f", required=True),
             "SPD_ARTERIAL":  st.column_config.NumberColumn("🛣️ Gần trục đường lớn (km/h)", min_value=5.0, max_value=120.0, step=1.0, format="%.0f", required=True),
             "SPD_SATELLITE": st.column_config.NumberColumn("🏘️ Đô thị vệ tinh (km/h)", min_value=5.0, max_value=120.0, step=1.0, format="%.0f", required=True),
@@ -90,7 +83,6 @@ def render_pre_routing_tab():
         key="fleet_zone_speed_matrix_editor"
     )
 
-    # Xuất Excel DIM_VEHICLE_SPEED.xlsx trực tiếp trên RAM
     spd_tuples = [
         ("", "ID_VEHICLE"), ("", "TRUCK"), ("", "MAX_WEIGHT_KG"), ("", "MAX_VOLUME_M3"),
         ("Vận tốc cơ sở", "Đô thị lõi"), ("Vận tốc cơ sở", "Gần trục đường lớn"),
@@ -104,12 +96,18 @@ def render_pre_routing_tab():
         key="dl_dim_vehicle_speed_matrix"
     )
 
-    # Lưu cấu hình vào Session State
+    speed_records = edited_speed_df.to_dict(orient="records") if not edited_speed_df.empty else []
+    avg_base_speed = (
+        float(edited_speed_df[["SPD_CORE", "SPD_ARTERIAL", "SPD_SATELLITE", "SPD_SUBURBAN"]].mean().mean())
+        if not edited_speed_df.empty else 35.0
+    )
+
     st.session_state["pre_routing_config"] = {
         "constraint_mode": constraint_mode,
-        "fleet_speed_matrix": edited_speed_df.to_dict(orient="records") if not edited_speed_df.empty else []
+        "fleet_speed_matrix": speed_records,
+        "avg_base_speed_kmh": round(avg_base_speed, 1)
     }
-    st.success("✅ Toàn bộ cấu hình Pre-Routing & Ma trận vận tốc theo khu vực đã được lưu!")
+    st.success(f"✅ Đã lưu cấu hình Pre-Routing & Ma trận vận tốc cơ sở (Vận tốc TB toàn đội xe: **{avg_base_speed:.1f} km/h**)!")
 
     del pool_df, speed_rows, edited_speed_df
     free_memory()
