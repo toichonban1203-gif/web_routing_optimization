@@ -3,6 +3,7 @@ import math
 import numpy as np
 from ortools.constraint_solver import routing_enums_pb2, pywrapcp
 
+
 def _check_route_feasible(ord_seq: list[int], orders: list[dict], dist_mat: np.ndarray, veh: dict, cfg: dict) -> bool:
     """Kiểm tra nhanh tải trọng, thể tích, số đơn, MAX_DISTANCE và quỹ thời gian trong ngày."""
     if len(ord_seq) > veh["MAX_ORDERS"]:
@@ -14,7 +15,6 @@ def _check_route_feasible(ord_seq: list[int], orders: list[dict], dist_mat: np.n
     if tot_v > veh["MAX_VOLUME_M3"]:
         return False
 
-    # Node 0 là kho, order i có index trong dist_mat là i + 1
     prev = 0
     km = 0.0
     for i in ord_seq:
@@ -40,7 +40,6 @@ def solve_nearest_neighbor(orders: list[dict], dist_mat: np.ndarray, vehicles: l
             continue
         seq, curr = [], 0
         while unvisited:
-            # Ưu tiên đơn hỏa tốc trước nếu có
             urgent_pool = [i for i in unvisited if orders[i].get("HOA_TOC")]
             pool = urgent_pool if urgent_pool else list(unvisited)
             candidates = sorted(pool, key=lambda i: float(dist_mat[curr, i + 1]))
@@ -61,71 +60,8 @@ def solve_nearest_neighbor(orders: list[dict], dist_mat: np.ndarray, vehicles: l
     return routes
 
 
-def solve_clarke_wright(orders: list[dict], dist_mat: np.ndarray, vehicles: list[dict], cfg: dict) -> list[dict]:
-    """2. Clarke-Wright Savings: Gộp tuyến theo độ tiết kiệm s(i,j), gán xe nhỏ nhất đủ chứa."""
-    n = len(orders)
-    if n == 0 or not vehicles:
-        return []
-
-    # Khởi tạo n tuyến đơn lẻ [0], [1], ...
-    sub_routes = {i: [i] for i in range(n)}
-    ord_to_route = {i: i for i in range(n)}
-
-    savings = []
-    for i in range(n):
-        d0i = float(dist_mat[0, i + 1])
-        for j in range(i + 1, n):
-            s_ij = d0i + float(dist_mat[0, j + 1]) - float(dist_mat[i + 1, j + 1])
-            if s_ij > 0:
-                savings.append((s_ij, i, j))
-    savings.sort(key=lambda x: x[0], reverse=True)
-
-    # Dùng xe lớn nhất làm trần kiểm tra khi gộp tuyến
-    max_veh = max(vehicles, key=lambda v: (v["MAX_WEIGHT_KG"], v["MAX_ORDERS"]))
-
-    for _, i, j in savings:
-        ri, rj = ord_to_route[i], ord_to_route[j]
-        if ri == rj:
-            continue
-        seq_i, seq_j = sub_routes[ri], sub_routes[rj]
-        merged = None
-        if seq_i[-1] == i and seq_j[0] == j:
-            merged = seq_i + seq_j
-        elif seq_j[-1] == j and seq_i[0] == i:
-            merged = seq_j + seq_i
-        if merged is None:
-            continue
-
-        # Bảo vệ hỏa tốc: không gộp thêm đơn thường vào trước đơn hỏa tốc
-        has_urgent = any(orders[x].get("HOA_TOC") for x in merged)
-        if has_urgent and not orders[merged[0]].get("HOA_TOC"):
-            continue
-
-        if _check_route_feasible(merged, orders, dist_mat, max_veh, cfg):
-            sub_routes[ri] = merged
-            del sub_routes[rj]
-            for node in merged:
-                ord_to_route[node] = ri
-
-    # Sắp xếp tuyến theo số đơn giảm dần và gán xe nhỏ nhất đủ chứa (tối ưu chi phí)
-    sorted_seqs = sorted(sub_routes.values(), key=len, reverse=True)
-    sorted_vehs = sorted(enumerate(vehicles), key=lambda x: (x[1]["MAX_WEIGHT_KG"], x[1]["FIXED_COST"]))
-    used_vehs = set()
-    routes = []
-
-    for seq in sorted_seqs:
-        for v_idx, veh in sorted_vehs:
-            if v_idx in used_vehs:
-                continue
-            if _check_route_feasible(seq, orders, dist_mat, veh, cfg):
-                used_vehs.add(v_idx)
-                routes.append({"veh_idx": v_idx, "order_indices": seq})
-                break
-    return routes
-
-
 def solve_ortools(orders: list[dict], dist_mat: np.ndarray, vehicles: list[dict], cfg: dict) -> list[dict]:
-    """3. OR-Tools Guided Local Search với seed & time_limit cố định."""
+    """2. OR-Tools Guided Local Search với time_limit cố định."""
     num_ord, num_veh = len(orders), len(vehicles)
     if num_ord == 0 or num_veh == 0:
         return []
