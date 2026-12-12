@@ -87,11 +87,11 @@ def _render_sidebar():
         else:
             st.caption("Chưa lưu cấu hình vận tốc cơ sở tại Tab 2.")
 
-        matrix_res = st.session_state.get("matrix_9_results")
+        matrix_res = st.session_state.get("matrix_6_results")
         if matrix_res:
             st.divider()
             st.markdown("### 🏆 3. Kết quả Định tuyến")
-            st.success(f"Đã chạy **{len(matrix_res)} / 9** phương án")
+            st.success(f"Đã chạy **{len(matrix_res)} / 6** phương án")
 
         st.divider()
         rss_mb = get_rss_mb()
@@ -122,7 +122,7 @@ def main():
         unsafe_allow_html=True,
     )
     st.caption(
-        "Khai báo dữ liệu nền (Tab 1) ➔ Phân tích nhu cầu & vận tốc (Tab 2) ➔ Phân cụm & Tối ưu định tuyến 9 phương án (Tab 3)."
+        "Khai báo dữ liệu nền (Tab 1) ➔ Phân tích nhu cầu & vận tốc (Tab 2) ➔ Phân cụm & Tối ưu định tuyến 6 phương án (Tab 3)."
     )
 
     tab1, tab2, tab3 = st.tabs([
@@ -131,7 +131,6 @@ def main():
         "🚛 Tab 3: Tối ưu định tuyến",
     ])
 
-    # --- TAB 1: KHAI BÁO & LÀM SẠCH 4 NGUỒN DỮ LIỆU ---
     with tab1:
         sub1, sub2, sub3, sub4 = st.tabs([
             "1️⃣ Hạm đội xe (Fleet)",
@@ -148,13 +147,11 @@ def main():
         with sub4:
             render_orders_input_section()
 
-    # --- TAB 2: PHÂN TÍCH ĐƠN HÀNG & CẤU HÌNH VẬN TỐC ---
     with tab2:
         render_orders_solving_tab()
         st.divider()
         render_pre_routing_tab()
 
-    # --- TAB 3: TỐI ƯU ĐỊNH TUYẾN (9 PHƯƠNG ÁN) ---
     with tab3:
         render_routing_engine_tab()
 
