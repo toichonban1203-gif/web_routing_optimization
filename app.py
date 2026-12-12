@@ -22,7 +22,7 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-    .block-container { padding-top: 1.5rem; padding-bottom: 2rem; }
+    .block-container { padding-top: 3.2rem; padding-bottom: 2rem; }
     div[data-testid="stMetric"] {
         background-color: #F8FAFC;
         border: 1px solid #E2E8F0;
@@ -112,9 +112,9 @@ def main():
 
     st.markdown(
         """
-        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 4px;">
-            <h1 style="margin: 0; padding: 0; font-size: 2.15rem;">🌐 Hệ Thống Quản Trị & Tối Ưu Vận Tải Thông Minh</h1>
-            <div style="font-size: 15px; font-weight: 600; color: #1E3A8A; background: #EFF6FF; padding: 6px 16px; border-radius: 999px; border: 1px solid #BFDBFE; box-shadow: 0 1px 2px rgba(0,0,0,0.04);">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 4px; margin-bottom: 6px;">
+            <h1 style="margin: 0; padding: 0; font-size: 1.85rem; line-height: 1.3;">🌐 Hệ Thống Quản Trị & Tối Ưu Vận Tải Thông Minh</h1>
+            <div style="font-size: 14px; font-weight: 600; color: #1E3A8A; background: #EFF6FF; padding: 6px 14px; border-radius: 999px; border: 1px solid #BFDBFE; white-space: nowrap;">
                 👤 Tác giả: Phạm Minh Thái
             </div>
         </div>
