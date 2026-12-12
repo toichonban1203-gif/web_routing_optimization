@@ -6,22 +6,22 @@ import pandas as pd
 import streamlit as st
 from modules3.clustering import cluster_hard_admin, cluster_time_poi, cluster_kmedoids_piecake
 from modules3.solvers import solve_nearest_neighbor, solve_clarke_wright, solve_ortools
-from modules3.evaluator import evaluate_solution_routes, route_unassigned_to_outsourced, compute_method_metrics
+from modules3.evaluator import evaluate_solution_routes, compute_method_metrics
 
 CLUSTER_METHODS = ["Gán cứng", "Theo thời gian", "K-Medoids"]
 ROUTING_METHODS = ["Nearest Neighbor", "Clarke-Wright", "OR-Tools"]
 
-# Chỉ giữ các cột tối thiểu trong session_state để tiết kiệm RAM cho cả 9 phương án
 SLIM_ROUTE_COLS = [
-    "Mã Chuyến", "Mẻ", "Cụm", "Mã Xe", "Loại Xe", "Thuê Ngoài",
+    "Mã Chuyến", "Mẻ", "Cụm", "Mã Xe", "Loại Xe",
     "Giờ Xuất", "Giờ Về", "Số Điểm", "Quãng Đường (km)",
-    "Tải (kg)", "Thể Tích (m³)", "Doanh Thu (VNĐ)", "Tổng Chi Phí (VNĐ)", "Lợi Nhuận (VNĐ)", "Ghi Chú"
+    "Tải (kg)", "Thể Tích (m³)", "Doanh Thu (VNĐ)", "Tổng Chi Phí (VNĐ)", "Lợi Nhuận (VNĐ)"
 ]
 SLIM_STOP_COLS = [
     "Mã Chuyến", "Mẻ", "Cụm", "Mã Xe", "Thứ Tự", "Mã Đơn", "Hỏa Tốc", "Nhóm POI",
     "Khách Hàng", "Địa Chỉ", "LAT", "LNG", "Giờ Đến", "Giờ Rời",
     "Đạt Giờ HC", "Đạt Giờ Vàng", "Tải Trọng (kg)", "Thể Tích (m³)", "Phí Ship (VNĐ)", "Tiền COD (VNĐ)"
 ]
+
 
 def run_single_combination(
     c_method: str,
@@ -34,30 +34,21 @@ def run_single_combination(
     cfg: dict,
     total_uploaded: int,
 ) -> dict:
-    """Chạy 1 tổ hợp (Phân cụm × Phân tuyến) từ ma trận OSRM đã cache sẵn."""
+    """Chạy 1 tổ hợp (Phân cụm × Phân tuyến) trên đội xe nội bộ."""
     t0 = time.perf_counter()
     combo_name = f"{c_method} × {r_method}"
-
-    # Map ORDER_ID -> index trong full_dist_mat (index 0 là kho)
     ord_id_to_mat_idx = {oid: idx + 1 for idx, oid in enumerate(df_ord["ORDER_ID"])}
 
-    # Tách sẵn đơn siêu trường (> 100kg hoặc > 5m3) đẩy thẳng sang thuê ngoài Full
-    oversized_mask = (df_ord["TOTAL_WEIGHT_KG"] > 100.0) | (df_ord["TOTAL_VOLUME_M3"] > 5.0)
-    df_std = df_ord[~oversized_mask].reset_index(drop=True)
-    unassigned_pool = df_ord[oversized_mask].to_dict("records")
-
-    all_routes, all_stops = [], []
+    all_routes, all_stops, unassigned_ids = [], [], []
     veh_free_min = {v["ID_VEHICLE"]: 0.0 for v in vehicles_base}
     fc_charged = set()
 
     avg_order_cap = float(np.mean([v["MAX_ORDERS"] for v in vehicles_base])) if vehicles_base else 60.0
 
-    # Chạy tuần tự theo từng Mẻ nhập kho (tôn trọng ràng buộc vật lý hàng về kho)
-    for batch_name, df_batch in df_std.groupby("BATCH", sort=False):
+    for batch_name, df_batch in df_ord.groupby("BATCH", sort=False):
         df_batch = df_batch.reset_index(drop=True)
         depart_min = float(df_batch["READY_MIN"].iloc[0])
 
-        # 1. Phân cụm
         if c_method == "Gán cứng":
             c_labels = cluster_hard_admin(df_batch, cfg.get("district_map", {}))
         elif c_method == "Theo thời gian":
@@ -73,13 +64,11 @@ def run_single_combination(
 
         df_batch["CLUSTER_LABEL"] = c_labels
 
-        # 2. Phân tuyến trong từng cụm
         for cl_name, df_cl in df_batch.groupby("CLUSTER_LABEL", sort=False):
             cl_orders = df_cl.to_dict("records")
             sub_idx = [0] + [ord_id_to_mat_idx[o["ORDER_ID"]] for o in cl_orders]
             sub_mat = full_dist_mat[np.ix_(sub_idx, sub_idx)]
 
-            # Cập nhật thời gian rảnh & chi phí cố định hiện tại của từng xe
             cur_vehs = []
             for v in vehicles_base:
                 vid = v["ID_VEHICLE"]
@@ -103,27 +92,27 @@ def run_single_combination(
 
             for i, o in enumerate(cl_orders):
                 if i not in assigned_set:
-                    unassigned_pool.append(o)
+                    unassigned_ids.append(o["ORDER_ID"])
             del sub_mat
-
-    # 3. Toàn bộ đơn rớt & đơn siêu trường đi qua màn hình Thuê ngoài
-    out_r, out_s = route_unassigned_to_outsourced(unassigned_pool, full_dist_mat, ord_id_to_mat_idx, cfg)
-    all_routes.extend(out_r)
-    all_stops.extend(out_s)
 
     solve_sec = time.perf_counter() - t0
     metrics = compute_method_metrics(
-        combo_name, c_method, r_method, total_uploaded, len(df_ord), all_routes, all_stops, solve_sec
+        combo_name, c_method, r_method, total_uploaded, len(df_ord),
+        all_routes, all_stops, len(unassigned_ids), solve_sec
     )
 
-    # Nén bảng kết quả chỉ giữ cột cần thiết để tiết kiệm RAM
     slim_routes = pd.DataFrame(all_routes).reindex(columns=SLIM_ROUTE_COLS).to_dict("records") if all_routes else []
     slim_stops = pd.DataFrame(all_stops).reindex(columns=SLIM_STOP_COLS).to_dict("records") if all_stops else []
 
-    del all_routes, all_stops, df_std, unassigned_pool
+    del all_routes, all_stops
     gc.collect()
 
-    return {"metrics": metrics, "routes": slim_routes, "stops": slim_stops}
+    return {
+        "metrics": metrics,
+        "routes": slim_routes,
+        "stops": slim_stops,
+        "unassigned_ids": unassigned_ids,
+    }
 
 
 def run_9_methods_matrix(
