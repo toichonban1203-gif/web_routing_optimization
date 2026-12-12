@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
-import math
 import numpy as np
-import pandas as pd
 from modules3.clustering import classify_poi_time_group
+
 
 def fmt_hhmm(mins: float) -> str:
     m = int(round(mins))
@@ -12,9 +11,9 @@ def fmt_hhmm(mins: float) -> str:
 def check_poi_golden_window(poi_group: str, arrival_min: float) -> bool:
     """Kiểm tra giờ đến có rơi vào khung giờ vàng của nhóm địa điểm không."""
     if poi_group == "HC_NE_TRUA":
-        return (510 <= arrival_min <= 690) or (810 <= arrival_min <= 990)  # 08:30-11:30 | 13:30-16:30
+        return (510 <= arrival_min <= 690) or (810 <= arrival_min <= 990)   # 08:30-11:30 | 13:30-16:30
     if poi_group == "NHA_DAN":
-        return (660 <= arrival_min <= 810) or (990 <= arrival_min <= 1110) # 11:00-13:30 | 16:30-18:30
+        return (660 <= arrival_min <= 810) or (990 <= arrival_min <= 1110)  # 11:00-13:30 | 16:30-18:30
     return True
 
 
@@ -31,7 +30,7 @@ def evaluate_solution_routes(
     fc_charged: set,
 ) -> tuple[list[dict], list[dict], set[int]]:
     """
-    Lớp đánh giá chung cho MỌI thuật toán:
+    Lớp đánh giá chung cho MỌI thuật toán trên đội xe nội bộ:
     Nhận chuỗi đơn -> Tính giờ thực tế, chi phí, ràng buộc, cập nhật lịch rảnh xe.
     """
     routes_out, stops_out, assigned_local = [], [], set()
@@ -98,7 +97,7 @@ def evaluate_solution_routes(
         vc = km * float(veh["VARIABLE_COST"])
         routes_out.append({
             "Mã Chuyến": route_code, "Mẻ": batch_name, "Cụm": cluster_name,
-            "Mã Xe": vid, "Loại Xe": veh["TRUCK"], "Thuê Ngoài": False,
+            "Mã Xe": vid, "Loại Xe": veh["TRUCK"],
             "Giờ Xuất": fmt_hhmm(t_start), "Giờ Về": fmt_hhmm(t),
             "Start_Min": t_start, "End_Min": t,
             "Số Điểm": len(seq), "Quãng Đường (km)": round(km, 2),
@@ -107,136 +106,9 @@ def evaluate_solution_routes(
             "Doanh Thu (VNĐ)": round(rev, 0), "Fixed Cost (VNĐ)": round(fc, 0),
             "Variable Cost (VNĐ)": round(vc, 0), "Tổng Chi Phí (VNĐ)": round(fc + vc, 0),
             "Lợi Nhuận (VNĐ)": round(rev - fc - vc, 0), "COD (VNĐ)": round(cod, 0),
-            "Ghi Chú": "Nội bộ",
         })
 
     return routes_out, stops_out, assigned_local
-
-
-def route_unassigned_to_outsourced(
-    unassigned_orders: list[dict],
-    full_dist_mat: np.ndarray,
-    ord_id_to_mat_idx: dict,
-    cfg: dict,
-) -> tuple[list[dict], list[dict]]:
-    """
-    Xử lý đơn rớt & đơn siêu trường qua Thuê ngoài (40 km/h, nghỉ trưa 12:00-13:00):
-    - < 20 kg và < 1 m³  -> Thuê ngoài Loại 2
-    - 20-100 kg hoặc 1-5 m³ -> Tiết kiệm Loại 1
-    - > 100 kg hoặc > 5 m³ -> Xe tải Full
-    """
-    if not unassigned_orders:
-        return [], []
-
-    tiers = {"LOAI_2": [], "LOAI_1": [], "FULL": []}
-    for o in unassigned_orders:
-        w, v = float(o["TOTAL_WEIGHT_KG"]), float(o["TOTAL_VOLUME_M3"])
-        if w > 100.0 or v > 5.0:
-            tiers["FULL"].append(o)
-        elif w >= 20.0 or v >= 1.0:
-            tiers["LOAI_1"].append(o)
-        else:
-            tiers["LOAI_2"].append(o)
-
-    tier_specs = {
-        "LOAI_2": ("Thuê ngoài Loại 2 (<20kg)", 50.0, 1.0, 150000.0, 4500.0),
-        "LOAI_1": ("Tiết kiệm Loại 1 (20-100kg)", 100.0, 5.0, 350000.0, 7500.0),
-        "FULL":   (cfg.get("full_truck_name", "Xe Tải Full (>100kg)"),
-                   float(cfg.get("full_truck_kg", 2500.0)),
-                   float(cfg.get("full_truck_m3", 15.0)),
-                   float(cfg.get("full_truck_fc", 950000.0)),
-                   float(cfg.get("full_truck_vc", 11000.0))),
-    }
-
-    out_routes, out_stops = [], []
-    spd = 40.0  # Quy định xe thuê ngoài chạy 40 km/h
-    srv_min = float(cfg["service_mins"])
-
-    for t_key, group_orders in tiers.items():
-        if not group_orders:
-            continue
-        label, cap_kg, cap_m3, fc, vc_rate = tier_specs[t_key]
-
-        # Gom tuyến tham lam gần nhất cho từng gói thuê ngoài
-        rem = list(group_orders)
-        trip_no = 0
-        while rem:
-            trip_no += 1
-            t = max(510.0, max(float(o.get("READY_MIN", 510.0)) for o in rem))
-            t_start = t
-            prev_idx, km, lw, lv, rev, cod = 0, 0.0, 0.0, 0.0, 0.0, 0.0
-            seq = []
-            lunch_added = False
-
-            while rem:
-                rem.sort(key=lambda o: float(full_dist_mat[prev_idx, ord_id_to_mat_idx[o["ORDER_ID"]]]))
-                cand = rem[0]
-                if lw + cand["TOTAL_WEIGHT_KG"] > cap_kg or lv + cand["TOTAL_VOLUME_M3"] > cap_m3:
-                    break
-                rem.pop(0)
-                m_idx = ord_id_to_mat_idx[cand["ORDER_ID"]]
-                seg_km = float(full_dist_mat[prev_idx, m_idx])
-                km += seg_km
-                t += (seg_km / spd) * 60.0
-
-                # Nghỉ trưa 12:00 - 13:00 (720 - 780)
-                if not lunch_added and t >= 720.0:
-                    t += 60.0
-                    lunch_added = True
-
-                seq.append(cand)
-                lw += cand["TOTAL_WEIGHT_KG"]
-                lv += cand["TOTAL_VOLUME_M3"]
-                rev += cand.get("SHIPPING_FEE", 0.0)
-                cod += cand.get("COD_AMOUNT", 0.0)
-
-                r_code = f"OUT_{t_key}_{trip_no}"
-                out_stops.append({
-                    "Mã Chuyến": r_code, "Mẻ": "Thuê Ngoài", "Cụm": label, "Mã Xe": f"EXT_{t_key}_{trip_no}",
-                    "Thứ Tự": len(seq), "Mã Đơn": cand["ORDER_ID"], "Hỏa Tốc": bool(cand.get("HOA_TOC", False)),
-                    "Nhóm POI": classify_poi_time_group(cand["LOCATION"], cand.get("DELIVERY_NOTE", "")),
-                    "Khách Hàng": cand["CUSTOMER_NAME"], "Địa Chỉ": cand["LOCATION"],
-                    "LAT": cand["LAT"], "LNG": cand["LNG"],
-                    "Giờ Đến": fmt_hhmm(t), "Giờ Rời": fmt_hhmm(t + srv_min),
-                    "Arrival_Min": round(t, 1), "Inbound_Min": float(cand.get("INBOUND_MIN", t_start)),
-                    "Đạt Giờ HC": cfg["biz_start_min"] <= t <= cfg["biz_end_min"],
-                    "Đạt Giờ Vàng": True,
-                    "Tải Trọng (kg)": cand["TOTAL_WEIGHT_KG"], "Thể Tích (m³)": cand["TOTAL_VOLUME_M3"],
-                    "Phí Ship (VNĐ)": cand.get("SHIPPING_FEE", 0.0), "Tiền COD (VNĐ)": cand.get("COD_AMOUNT", 0.0),
-                })
-                t += srv_min
-                prev_idx = m_idx
-
-            if not seq:
-                # Đơn đơn lẻ vượt cả sức chứa tối đa của gói -> cho đi 1 chuyến riêng
-                cand = rem.pop(0)
-                m_idx = ord_id_to_mat_idx[cand["ORDER_ID"]]
-                km = float(full_dist_mat[0, m_idx]) * 2.0
-                t += (km / spd) * 60.0 + srv_min
-                seq = [cand]
-                lw, lv = cand["TOTAL_WEIGHT_KG"], cand["TOTAL_VOLUME_M3"]
-                rev, cod = cand.get("SHIPPING_FEE", 0.0), cand.get("COD_AMOUNT", 0.0)
-            else:
-                back_km = float(full_dist_mat[prev_idx, 0])
-                km += back_km
-                t += (back_km / spd) * 60.0
-
-            vc = km * vc_rate
-            out_routes.append({
-                "Mã Chuyến": f"OUT_{t_key}_{trip_no}", "Mẻ": "Thuê Ngoài", "Cụm": label,
-                "Mã Xe": f"EXT_{t_key}_{trip_no}", "Loại Xe": label, "Thuê Ngoài": True,
-                "Giờ Xuất": fmt_hhmm(t_start), "Giờ Về": fmt_hhmm(t),
-                "Start_Min": t_start, "End_Min": t,
-                "Số Điểm": len(seq), "Quãng Đường (km)": round(km, 2),
-                "Tải (kg)": round(lw, 1), "Sức Chứa (kg)": cap_kg,
-                "Thể Tích (m³)": round(lv, 3), "Sức Chứa (m³)": cap_m3,
-                "Doanh Thu (VNĐ)": round(rev, 0), "Fixed Cost (VNĐ)": round(fc, 0),
-                "Variable Cost (VNĐ)": round(vc, 0), "Tổng Chi Phí (VNĐ)": round(fc + vc, 0),
-                "Lợi Nhuận (VNĐ)": round(rev - fc - vc, 0), "COD (VNĐ)": round(cod, 0),
-                "Ghi Chú": "Đã bao gồm nghỉ trưa" if lunch_added else "Thuê ngoài",
-            })
-
-    return out_routes, out_stops
 
 
 def compute_method_metrics(
@@ -247,6 +119,7 @@ def compute_method_metrics(
     total_valid: int,
     routes: list[dict],
     stops: list[dict],
+    unassigned_count: int,
     solve_sec: float,
 ) -> dict:
     """Tính toàn bộ chỉ số Bảng 1, Bảng 2 và Bảng 4 cho 1 trong 9 phương án."""
@@ -267,7 +140,6 @@ def compute_method_metrics(
     fill_v = (sum(r["Thể Tích (m³)"] for r in routes) / max(0.01, sum(r["Sức Chứa (m³)"] for r in routes))) * 100.0
     avg_lead_mins = float(np.mean([max(0.0, s["Arrival_Min"] - s["Inbound_Min"]) for s in stops])) if stops else 0.0
 
-    # Customer Service Level tổng hợp (0 - 100 điểm)
     csl_score = (
         0.40 * (n_success / max(1, total_valid) * 100.0)
         + 0.30 * (n_golden / max(1, n_dispatched) * 100.0)
@@ -281,6 +153,7 @@ def compute_method_metrics(
         "Tổng Đơn Tải Lên": total_uploaded,
         "Đơn Hợp Lệ": total_valid,
         "Đơn Xuất Kho": n_dispatched,
+        "Đơn Chưa Xếp": unassigned_count,
         "Đơn Thành Công": n_success,
         "Tỷ Lệ Thành Công (%)": round(n_success / max(1, total_valid) * 100.0, 1),
         "Tổng Km": round(tot_km, 1),
