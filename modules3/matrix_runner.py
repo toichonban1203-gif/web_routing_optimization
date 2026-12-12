@@ -5,11 +5,12 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 from modules3.clustering import cluster_hard_admin, cluster_time_poi, cluster_kmedoids_piecake
-from modules3.solvers import solve_nearest_neighbor, solve_clarke_wright, solve_ortools
+from modules3.solvers import solve_nearest_neighbor, solve_ortools
 from modules3.evaluator import evaluate_solution_routes, compute_method_metrics
 
 CLUSTER_METHODS = ["Gán cứng", "Theo thời gian", "K-Medoids"]
-ROUTING_METHODS = ["Nearest Neighbor", "Clarke-Wright", "OR-Tools"]
+ROUTING_METHODS = ["Nearest Neighbor", "OR-Tools"]
+VALID_COMBO_KEYS = {f"{c} × {r}" for c in CLUSTER_METHODS for r in ROUTING_METHODS}
 
 SLIM_ROUTE_COLS = [
     "Mã Chuyến", "Mẻ", "Cụm", "Mã Xe", "Loại Xe",
@@ -78,8 +79,6 @@ def run_single_combination(
 
             if r_method == "Nearest Neighbor":
                 raw_routes = solve_nearest_neighbor(cl_orders, sub_mat, cur_vehs, cfg)
-            elif r_method == "Clarke-Wright":
-                raw_routes = solve_clarke_wright(cl_orders, sub_mat, cur_vehs, cfg)
             else:
                 raw_routes = solve_ortools(cl_orders, sub_mat, cur_vehs, cfg)
 
@@ -115,7 +114,7 @@ def run_single_combination(
     }
 
 
-def run_9_methods_matrix(
+def run_6_methods_matrix(
     df_ord: pd.DataFrame,
     full_dist_mat: np.ndarray,
     wh_lat: float,
@@ -125,8 +124,11 @@ def run_9_methods_matrix(
     total_uploaded: int,
     selected_only: tuple[str, str] | None = None,
 ) -> dict:
-    """Chạy 1 hoặc cả 9 phương án và lưu gọn vào st.session_state['matrix_9_results']."""
-    store = st.session_state.setdefault("matrix_9_results", {})
+    """Chạy 1 hoặc cả 6 phương án (3 Phân cụm × 2 Phân tuyến) và lưu gọn vào session_state."""
+    raw_store = st.session_state.get("matrix_6_results", {})
+    store = {k: v for k, v in raw_store.items() if k in VALID_COMBO_KEYS}
+    st.session_state["matrix_6_results"] = store
+
     combos = [selected_only] if selected_only else [(c, r) for c in CLUSTER_METHODS for r in ROUTING_METHODS]
 
     prog = st.progress(0.0)
@@ -146,7 +148,7 @@ def run_9_methods_matrix(
 
 
 def compute_weighted_ranking(summary_df: pd.DataFrame, weights: dict) -> pd.DataFrame:
-    """Chuẩn hóa Min-Max từng chỉ số và xếp hạng 1-9 cho Bảng 4."""
+    """Chuẩn hóa Min-Max từng chỉ số và xếp hạng 1-6 cho Bảng 4."""
     if summary_df.empty:
         return summary_df
     df = summary_df.copy()
