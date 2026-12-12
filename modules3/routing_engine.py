@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 import datetime as dt
 import io
-import math
 import numpy as np
 import pandas as pd
 import plotly.express as px
@@ -12,7 +11,8 @@ from modules.utils_master import parse_num, free_memory, to_float_series
 from modules3.matrix_runner import (
     CLUSTER_METHODS,
     ROUTING_METHODS,
-    run_9_methods_matrix,
+    VALID_COMBO_KEYS,
+    run_6_methods_matrix,
     compute_weighted_ranking,
 )
 from modules3.routing_timeline import render_dispatch_timeline, _fetch_osrm_road_geometry, ROUTE_PALETTE
@@ -21,26 +21,67 @@ OSRM_TABLE_URL = "http://router.project-osrm.org/table/v1/driving"
 ORD_NUM_COLS = ["TOTAL_WEIGHT_KG", "TOTAL_VOLUME_M3", "SHIPPING_FEE", "COD_AMOUNT"]
 
 DEFAULT_DISTRICT_MAP_DF = pd.DataFrame([
-    {"Từ khóa Quận/Huyện": "hoàn kiếm", "Tên Cụm": "Cụm 1: Trung Tâm Lõi"},
-    {"Từ khóa Quận/Huyện": "ba đình",   "Tên Cụm": "Cụm 1: Trung Tâm Lõi"},
-    {"Từ khóa Quận/Huyện": "đống đa",   "Tên Cụm": "Cụm 1: Trung Tâm Lõi"},
+    {"Từ khóa Quận/Huyện": "hoàn kiếm",    "Tên Cụm": "Cụm 1: Trung Tâm Lõi"},
+    {"Từ khóa Quận/Huyện": "ba đình",      "Tên Cụm": "Cụm 1: Trung Tâm Lõi"},
+    {"Từ khóa Quận/Huyện": "đống đa",      "Tên Cụm": "Cụm 1: Trung Tâm Lõi"},
     {"Từ khóa Quận/Huyện": "hai bà trưng", "Tên Cụm": "Cụm 2: Phía Nam & Đông"},
-    {"Từ khóa Quận/Huyện": "hoàng mai", "Tên Cụm": "Cụm 2: Phía Nam & Đông"},
-    {"Từ khóa Quận/Huyện": "long biên", "Tên Cụm": "Cụm 2: Phía Nam & Đông"},
-    {"Từ khóa Quận/Huyện": "cầu giấy",  "Tên Cụm": "Cụm 3: Phía Tây"},
-    {"Từ khóa Quận/Huyện": "thanh xuân", "Tên Cụm": "Cụm 3: Phía Tây"},
-    {"Từ khóa Quận/Huyện": "nam từ liêm", "Tên Cụm": "Cụm 3: Phía Tây"},
-    {"Từ khóa Quận/Huyện": "bắc từ liêm", "Tên Cụm": "Cụm 3: Phía Tây"},
-    {"Từ khóa Quận/Huyện": "tây hồ",    "Tên Cụm": "Cụm 3: Phía Tây"},
-    {"Từ khóa Quận/Huyện": "hà đông",   "Tên Cụm": "Cụm 4: Vành Đai & Ngoại Thành"},
-    {"Từ khóa Quận/Huyện": "thanh trì", "Tên Cụm": "Cụm 4: Vành Đai & Ngoại Thành"},
-    {"Từ khóa Quận/Huyện": "gia lâm",   "Tên Cụm": "Cụm 4: Vành Đai & Ngoại Thành"},
-    {"Từ khóa Quận/Huyện": "đông anh",  "Tên Cụm": "Cụm 4: Vành Đai & Ngoại Thành"},
+    {"Từ khóa Quận/Huyện": "hoàng mai",    "Tên Cụm": "Cụm 2: Phía Nam & Đông"},
+    {"Từ khóa Quận/Huyện": "long biên",    "Tên Cụm": "Cụm 2: Phía Nam & Đông"},
+    {"Từ khóa Quận/Huyện": "cầu giấy",     "Tên Cụm": "Cụm 3: Phía Tây"},
+    {"Từ khóa Quận/Huyện": "thanh xuân",   "Tên Cụm": "Cụm 3: Phía Tây"},
+    {"Từ khóa Quận/Huyện": "nam từ liêm",  "Tên Cụm": "Cụm 3: Phía Tây"},
+    {"Từ khóa Quận/Huyện": "bắc từ liêm",  "Tên Cụm": "Cụm 3: Phía Tây"},
+    {"Từ khóa Quận/Huyện": "tây hồ",       "Tên Cụm": "Cụm 3: Phía Tây"},
+    {"Từ khóa Quận/Huyện": "hà đông",      "Tên Cụm": "Cụm 4: Vành Đai & Ngoại Thành"},
+    {"Từ khóa Quận/Huyện": "thanh trì",    "Tên Cụm": "Cụm 4: Vành Đai & Ngoại Thành"},
+    {"Từ khóa Quận/Huyện": "gia lâm",      "Tên Cụm": "Cụm 4: Vành Đai & Ngoại Thành"},
+    {"Từ khóa Quận/Huyện": "đông anh",     "Tên Cụm": "Cụm 4: Vành Đai & Ngoại Thành"},
 ])
 
 
 # ============================================================================
-# 🛡️ 1. CHUẨN HÓA ĐẦU VÀO & MA TRẬN OSRM DÙNG CHUNG (CHƠI TRÊN CÙNG 1 SÂN)
+# 🎨 HELPER VẼ THẺ KPI Ô VUÔNG CHỮ TO MÀU SINH ĐỘNG
+# ============================================================================
+def _render_kpi_cards(cards: list[dict], cols_per_row: int = 4):
+    for start in range(0, len(cards), cols_per_row):
+        row_cards = cards[start:start + cols_per_row]
+        cols = st.columns(len(row_cards))
+        for col, c in zip(cols, row_cards):
+            bg = c.get("bg", "#F8FAFC")
+            border = c.get("border", "#CBD5E1")
+            accent = c.get("accent", "#0F172A")
+            icon = c.get("icon", "📊")
+            col.markdown(
+                f"""
+                <div style="
+                    background: {bg};
+                    border: 2px solid {border};
+                    border-radius: 14px;
+                    padding: 16px 18px;
+                    margin-bottom: 12px;
+                    box-shadow: 0 3px 8px rgba(15, 23, 42, 0.05);
+                    min-height: 132px;
+                    display: flex;
+                    flex-direction: column;
+                    justify-content: space-between;
+                ">
+                    <div style="font-size: 13px; font-weight: 700; color: #334155; text-transform: uppercase; letter-spacing: 0.3px;">
+                        {icon} {c['title']}
+                    </div>
+                    <div style="font-size: 27px; font-weight: 800; color: {accent}; line-height: 1.2; margin: 6px 0;">
+                        {c['value']}
+                    </div>
+                    <div style="font-size: 12.5px; font-weight: 600; color: #475569;">
+                        {c.get('sub', '')}
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+
+# ============================================================================
+# 🛡️ 1. CHUẨN HÓA ĐẦU VÀO & MA TRẬN OSRM DÙNG CHUNG
 # ============================================================================
 def _sanitize_geo_df(df: pd.DataFrame, id_col: str, keep_cols: list) -> pd.DataFrame:
     clean = df.reindex(columns=keep_cols)
@@ -74,12 +115,12 @@ def _get_batch_ready_min(batch_id: str, batch_window: str = "") -> float:
             return int(hh) * 60.0 + int(mm) + buffer_m
         except Exception:
             pass
-    return 510.0  # 08:30 mặc định
+    return 510.0
 
 
 @st.cache_data(ttl=1800, max_entries=3, show_spinner=False)
 def fetch_osrm_matrix_cached(coords_tuple: tuple, chunk_size: int = 45) -> np.ndarray:
-    """Tính ma trận khoảng cách OSRM một lần duy nhất cho toàn bộ điểm, cache lại cho cả 9 phương án."""
+    """Tính ma trận khoảng cách OSRM một lần duy nhất cho toàn bộ điểm, cache lại cho cả 6 phương án."""
     n = len(coords_tuple)
     dist_km = np.zeros((n, n), dtype=np.float64)
     coords = [f"{lng:.6f},{lat:.6f}" for lat, lng in coords_tuple]
@@ -132,9 +173,7 @@ def _load_shared_inputs():
     df_ord["BATCH"] = df_ord["BATCH"].fillna("Mẻ 1").astype(str).str.strip().replace("", "Mẻ 1")
     df_ord["BATCH_WINDOW"] = df_ord["BATCH_WINDOW"].fillna("07:00 ➔ 08:15").astype(str).str.strip()
     df_ord["INBOUND_MIN"] = df_ord["INBOUND_TIME"].apply(_hhmm_to_min)
-    df_ord["READY_MIN"] = [
-        _get_batch_ready_min(b, w) for b, w in zip(df_ord["BATCH"], df_ord["BATCH_WINDOW"])
-    ]
+    df_ord["READY_MIN"] = [_get_batch_ready_min(b, w) for b, w in zip(df_ord["BATCH"], df_ord["BATCH_WINDOW"])]
 
     veh_cols = ["ID_VEHICLE", "TRUCK", "MAX_WEIGHT_KG", "MAX_VOLUME_M3", "FIXED_COST", "VARIABLE_COST", "MAX_DISTANCE"]
     df_veh = st.session_state["fleet_final_df"].reindex(columns=veh_cols)
@@ -152,68 +191,55 @@ def _load_shared_inputs():
 
 
 # ============================================================================
-# ⚙️ 2. CẤU HÌNH SÂN CHƠI CHUNG & THAM SỐ 9 PHƯƠNG ÁN
+# ⚙️ 2. CẤU HÌNH SÂN CHƠI CHUNG & THAM SỐ 6 PHƯƠNG ÁN
 # ============================================================================
-def _render_shared_config(pr_cfg: dict, df_veh: pd.DataFrame) -> tuple[dict, tuple[str, str]]:
-    st.markdown("### ⚙️ 1. Cấu Hình Sân Chơi Chung (Áp dụng đồng nhất cho cả 9 phương án)")
+def _render_shared_config(pr_cfg: dict, df_veh: pd.DataFrame) -> tuple[dict, tuple[str, str], bool, bool]:
+    st.markdown("### ⚙️ 1. Cấu Hình Sân Chơi Chung (Áp dụng đồng nhất cho cả 6 phương án)")
 
     c1, c2, c3, c4 = st.columns([1.3, 1.2, 1.2, 1.2])
     run_date = c1.date_input(
         "📅 Ngày vận hành (YYYY-MM-DD):",
         value=dt.date.today(),
         format="YYYY-MM-DD",
-        key="m9_run_date",
+        key="m6_run_date",
     )
-    weekday_idx = run_date.weekday()  # 0=T2 ... 6=CN
+    weekday_idx = run_date.weekday()
     weekday_names = ["Thứ 2", "Thứ 3", "Thứ 4", "Thứ 5", "Thứ 6", "Thứ 7", "Chủ Nhật"]
     speed_divisor = 2.0 if weekday_idx in (0, 4) else 1.5
     c1.caption(f"🗓️ **{run_date.strftime('%d/%m/%Y')} ({weekday_names[weekday_idx]})** ➔ Chia vận tốc **{speed_divisor}x**")
 
     base_speed = c2.number_input(
         "🚀 Vận tốc cơ sở TB (km/h):", min_value=10.0, max_value=80.0,
-        value=float(pr_cfg.get("avg_base_speed_kmh", 35.0) or 35.0), step=1.0, key="m9_base_spd"
+        value=float(pr_cfg.get("avg_base_speed_kmh", 35.0) or 35.0), step=1.0, key="m6_base_spd"
     )
     service_mins = c3.number_input(
-        "⏱️ Bốc/dỡ mỗi điểm (phút):", min_value=1.0, max_value=30.0, value=3.0, step=0.5, key="m9_srv"
+        "⏱️ Bốc/dỡ mỗi điểm (phút):", min_value=1.0, max_value=30.0, value=3.0, step=0.5, key="m6_srv"
     )
     time_limit_sec = c4.number_input(
-        "⏱️ Time Limit OR-Tools (giây/cụm):", min_value=1, max_value=20, value=3, step=1, key="m9_tlim"
+        "⏱️ Time Limit OR-Tools (giây/cụm):", min_value=1, max_value=20, value=3, step=1, key="m6_tlim"
     )
 
     k1, k2, k3, k4 = st.columns([1.1, 1.1, 1.1, 1.4])
-    moto_cap = k1.number_input("🏍️ Tối đa đơn/Xe máy:", min_value=10, max_value=200, value=60, step=5, key="m9_moto_cap")
-    van_cap = k2.number_input("🚐 Tối đa đơn/Xe Van:", min_value=20, max_value=400, value=120, step=10, key="m9_van_cap")
-    angle_weight = k3.slider("🥧 Trọng số góc Pie-Cake:", 0.0, 1.0, 0.65, 0.05, key="m9_angle_w")
-    seed = k4.number_input("🎲 Seed cố định (Reproducible):", min_value=1, max_value=9999, value=42, step=1, key="m9_seed")
+    moto_cap = k1.number_input("🏍️ Tối đa đơn/Xe máy:", min_value=10, max_value=200, value=60, step=5, key="m6_moto_cap")
+    van_cap = k2.number_input("🚐 Tối đa đơn/Xe Van:", min_value=20, max_value=400, value=120, step=10, key="m6_van_cap")
+    angle_weight = k3.slider("🥧 Trọng số góc Pie-Cake:", 0.0, 1.0, 0.65, 0.05, key="m6_angle_w")
+    seed = k4.number_input("🎲 Seed cố định (Reproducible):", min_value=1, max_value=9999, value=42, step=1, key="m6_seed")
 
-    # Khung giờ hành chính & Quy định chi phí
     t1, t2, t3, t4 = st.columns([1.1, 1.1, 1.1, 1.6])
-    biz_start = t1.time_input("🕗 Bắt đầu giờ nhận hàng:", value=dt.time(8, 30), key="m9_biz_start")
-    biz_end = t2.time_input("🕠 Kết thúc giờ nhận hàng:", value=dt.time(17, 30), key="m9_biz_end")
-    fill_penalty = t3.number_input("📦 Phạt ép đầy xe (đ/kg):", min_value=0, value=2500, step=200, key="m9_fill_pen")
+    biz_start = t1.time_input("🕗 Bắt đầu giờ nhận hàng:", value=dt.time(8, 30), key="m6_biz_start")
+    biz_end = t2.time_input("🕠 Kết thúc giờ nhận hàng:", value=dt.time(17, 30), key="m6_biz_end")
+    fill_penalty = t3.number_input("📦 Phạt ép đầy xe (đ/kg):", min_value=0, value=2500, step=200, key="m6_fill_pen")
     fc_once = t4.radio(
         "💰 Tính Fixed Cost xe nội bộ:",
         ["Tính 1 lần / Ngày", "Tính trên mỗi chuyến"],
-        index=0, horizontal=True, key="m9_fc_mode"
+        index=0, horizontal=True, key="m6_fc_mode"
     ) == "Tính 1 lần / Ngày"
 
-    # Expander cấu hình Gán cứng Quận/Huyện & Xe thuê ngoài Full (> 100kg hoặc > 5m3)
-    with st.expander("🛠️ Cấu hình nâng cao: Bảng Quận/Huyện (Gán cứng) & Xe Thuê Ngoài Full (>100kg / >5m³)", expanded=False):
-        col_adm, col_full = st.columns([1.4, 1.2])
-        with col_adm:
-            st.caption("📍 **Bảng ánh xạ Quận/Huyện cho phương pháp Gán cứng** (Không khớp sẽ gán về tâm gần nhất):")
-            edited_dist_df = st.data_editor(
-                DEFAULT_DISTRICT_MAP_DF, num_rows="dynamic", use_container_width=True, key="m9_district_editor"
-            )
-        with col_full:
-            st.caption("🚛 **Cấu hình xe thuê ngoài 'Full' (cho đơn > 100 kg hoặc > 5 m³):**")
-            full_name = st.text_input("Tên gói xe tải Full:", value="Xe Tải 2.5 Tấn Thuê Ngoài (Full)", key="m9_full_name")
-            fc1, fc2 = st.columns(2)
-            full_kg = fc1.number_input("Tải trọng tối đa (kg):", min_value=200.0, max_value=20000.0, value=2500.0, step=100.0, key="m9_full_kg")
-            full_m3 = fc2.number_input("Thể tích tối đa (m³):", min_value=1.0, max_value=100.0, value=15.0, step=1.0, key="m9_full_m3")
-            fc3, fc4 = st.columns(2)
-            full_fc = fc3.number_input("Fixed Cost / chuyến (đ):", min_value=0.0, value=950000.0, step=50000.0, key="m9_full_fc")
-            full_vc = fc4.number_input("Variable Cost (đ/km):", min_value=0.0, value=11000.0, step=500.0, key="m9_full_vc")
+    with st.expander("📍 Bảng ánh xạ Quận/Huyện cho phương pháp Gán cứng (Tùy chỉnh)", expanded=False):
+        st.caption("Các địa chỉ không khớp từ khóa Quận/Huyện sẽ tự động gán về tâm cụm gần nhất.")
+        edited_dist_df = st.data_editor(
+            DEFAULT_DISTRICT_MAP_DF, num_rows="dynamic", use_container_width=True, key="m6_district_editor"
+        )
 
     district_map = {
         str(r["Từ khóa Quận/Huyện"]).strip().lower(): str(r["Tên Cụm"]).strip()
@@ -221,7 +247,6 @@ def _render_shared_config(pr_cfg: dict, df_veh: pd.DataFrame) -> tuple[dict, tup
         if str(r.get("Từ khóa Quận/Huyện") or "").strip() and str(r.get("Tên Cụm") or "").strip()
     }
 
-    # Chuẩn bị danh sách xe nội bộ kèm vận tốc thực tế & công suất đơn
     spd_matrix = pr_cfg.get("fleet_speed_matrix", [])
     base_lookup = {}
     for r in spd_matrix:
@@ -261,21 +286,15 @@ def _render_shared_config(pr_cfg: dict, df_veh: pd.DataFrame) -> tuple[dict, tup
         "fill_penalty": float(fill_penalty),
         "fc_once_per_day": fc_once,
         "district_map": district_map,
-        "full_truck_name": full_name,
-        "full_truck_kg": float(full_kg),
-        "full_truck_m3": float(full_m3),
-        "full_truck_fc": float(full_fc),
-        "full_truck_vc": float(full_vc),
         "vehicles_base": vehicles_base,
     }
 
-    # Chọn tổ hợp riêng lẻ nếu người dùng muốn chạy thử 1 phương án
     st.divider()
     b1, b2, b3, b4 = st.columns([1.3, 1.3, 1.4, 1.6])
-    sel_c = b1.selectbox("Chọn Phân cụm:", CLUSTER_METHODS, index=2, key="m9_pick_c")
-    sel_r = b2.selectbox("Chọn Phân tuyến:", ROUTING_METHODS, index=2, key="m9_pick_r")
+    sel_c = b1.selectbox("Chọn Phân cụm:", CLUSTER_METHODS, index=2, key="m6_pick_c")
+    sel_r = b2.selectbox("Chọn Phân tuyến:", ROUTING_METHODS, index=1, key="m6_pick_r")
     run_one = b3.button("▶️ Chạy riêng phương án đang chọn", use_container_width=True, key="btn_run_1_method")
-    run_all = b4.button("🚀 Chạy cả 9 phương án (3 × 3)", type="primary", use_container_width=True, key="btn_run_9_methods")
+    run_all = b4.button("🚀 Chạy cả 6 phương án (3 × 2)", type="primary", use_container_width=True, key="btn_run_6_methods")
 
     return cfg, (sel_c, sel_r), run_one, run_all
 
@@ -293,9 +312,9 @@ def _render_two_maps(stops_list: list, routes_list: list, wh_row: dict, combo_ke
 
     m_f1, m_f2, m_f3 = st.columns([2.0, 1.3, 1.3])
     veh_opts = ["Tất cả các xe"] + sorted(df_r["Mã Xe"].unique().tolist())
-    sel_veh = m_f1.selectbox("🚚 Lọc theo xe:", veh_opts, key=f"map9_veh_{combo_key}")
-    use_road = m_f2.checkbox("🛣️ Bám đường thật OSRM (Lazy)", value=True, key=f"map9_road_{combo_key}")
-    show_nums = m_f3.checkbox("🔢 Hiện số thứ tự điểm giao", value=False, key=f"map9_num_{combo_key}")
+    sel_veh = m_f1.selectbox("🚚 Lọc theo xe:", veh_opts, key=f"map6_veh_{combo_key}")
+    use_road = m_f2.checkbox("🛣️ Bám đường thật OSRM (Lazy)", value=True, key=f"map6_road_{combo_key}")
+    show_nums = m_f3.checkbox("🔢 Hiện số thứ tự điểm giao", value=False, key=f"map6_num_{combo_key}")
 
     if sel_veh != "Tất cả các xe":
         df_r = df_r[df_r["Mã Xe"] == sel_veh]
@@ -306,7 +325,6 @@ def _render_two_maps(stops_list: list, routes_list: list, wh_row: dict, combo_ke
 
     col_left, col_right = st.columns(2)
 
-    # --- BẢN ĐỒ TRÁI: PHÂN CỤM (Gán cứng / Theo thời gian POI / K-Medoids Pie-Cake) ---
     with col_left:
         st.markdown("##### 🧩 Bản Đồ Phân Cụm")
         fig_cl = go.Figure()
@@ -318,7 +336,7 @@ def _render_two_maps(stops_list: list, routes_list: list, wh_row: dict, combo_ke
         is_piecake = "K-Medoids" in combo_key
         for idx, (cl_lbl, grp) in enumerate(df_s.groupby("Cụm", sort=False)):
             color = ROUTE_PALETTE[idx % len(ROUTE_PALETTE)]
-            if is_piecake and "Thuê" not in str(cl_lbl):
+            if is_piecake:
                 fig_cl.add_trace(go.Scattermap(
                     lat=[wh_lat, float(grp["LAT"].mean())],
                     lon=[wh_lng, float(grp["LNG"].mean())],
@@ -342,7 +360,6 @@ def _render_two_maps(stops_list: list, routes_list: list, wh_row: dict, combo_ke
         )
         st.plotly_chart(fig_cl, use_container_width=True, key=f"fig_cl_{combo_key}_{sel_veh}")
 
-    # --- BẢN ĐỒ PHẢI: TUYẾN ĐƯỜNG THỰC TẾ ---
     with col_right:
         st.markdown("##### 🛣️ Bản Đồ Tuyến Đường Giao Hàng")
         fig_rt = go.Figure()
@@ -406,13 +423,13 @@ def _render_two_maps(stops_list: list, routes_list: list, wh_row: dict, combo_ke
 
 
 # ============================================================================
-# 📊 4. HIỂN THỊ BẢNG 1–3 THEO PHƯƠNG ÁN & BẢNG 4 SO SÁNH 9 PHƯƠNG ÁN
+# 📊 4. HIỂN THỊ BẢNG 1–3 (THẺ KPI Ô VUÔNG) & BẢNG 4 (BIỂU ĐỒ CỘT 6 PHƯƠNG ÁN)
 # ============================================================================
 @st.cache_data(max_entries=2, ttl=600, show_spinner=False)
-def _export_9_methods_excel(summary_records: list, active_routes: list, active_stops: list) -> bytes:
+def _export_6_methods_excel(summary_records: list, active_routes: list, active_stops: list) -> bytes:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-        pd.DataFrame(summary_records).to_excel(writer, sheet_name="SO_SANH_9_PHUONG_AN", index=False)
+        pd.DataFrame(summary_records).to_excel(writer, sheet_name="SO_SANH_6_PHUONG_AN", index=False)
         if active_routes:
             pd.DataFrame(active_routes).to_excel(writer, sheet_name="CHI_TIET_TUYEN_DANG_CHON", index=False)
         if active_stops:
@@ -423,7 +440,11 @@ def _export_9_methods_excel(summary_records: list, active_routes: list, active_s
 
 
 def _render_dashboard(wh_row: dict):
-    store = st.session_state.get("matrix_9_results")
+    raw_store = st.session_state.get("matrix_6_results")
+    if not raw_store:
+        return
+
+    store = {k: v for k, v in raw_store.items() if k in VALID_COMBO_KEYS}
     if not store:
         return
 
@@ -435,51 +456,150 @@ def _render_dashboard(wh_row: dict):
         "🎯 Chọn phương án xem chi tiết (Bảng 1 ➔ Bảng 3):",
         options=available_keys,
         index=len(available_keys) - 1,
-        key="m9_view_selector",
+        key="m6_view_selector",
     )
 
     pack = store[active_key]
     m = pack["metrics"]
 
     # ------------------------------------------------------------------------
-    # BẢNG 1: DAILY OPERATIONS OVERVIEW (PHỄU ĐƠN HÀNG)
+    # BẢNG 1: DAILY OPERATIONS OVERVIEW (THẺ KPI Ô VUÔNG MÀU + PHỄU)
     # ------------------------------------------------------------------------
     st.markdown(f"### 📥 Bảng 1: Daily Operations Overview — `{active_key}`")
     tot_up = m["Tổng Đơn Tải Lên"]
     tot_val = m["Đơn Hợp Lệ"]
     tot_disp = m["Đơn Xuất Kho"]
     tot_succ = m["Đơn Thành Công"]
+    tot_unass = m.get("Đơn Chưa Xếp", max(0, tot_val - tot_disp))
 
-    f1, f2, f3, f4 = st.columns(4)
-    f1.metric("1. Tổng đơn qua xử lý", f"{tot_up:,} đơn", delta="100.0%", delta_color="off")
-    f2.metric("2. Đơn hợp lệ (sau làm sạch)", f"{tot_val:,} đơn", delta=f"{tot_val / max(1, tot_up) * 100:.1f}% tổng tải lên", delta_color="off")
-    f3.metric("3. Đơn đã xuất kho", f"{tot_disp:,} đơn", delta=f"{tot_disp / max(1, tot_val) * 100:.1f}% đơn hợp lệ", delta_color="off")
-    f4.metric(
-        "4. Đơn giao thành công (8:30–17:30)",
-        f"{tot_succ:,} đơn",
-        delta=f"{tot_succ / max(1, tot_disp) * 100:.1f}% xuất kho | {tot_succ / max(1, tot_up) * 100:.1f}% E2E",
-    )
+    funnel_cards = [
+        {
+            "icon": "📂",
+            "title": "1. Tổng Đơn Qua Xử Lý",
+            "value": f"{tot_up:,} đơn",
+            "sub": "100.0% dữ liệu đầu vào",
+            "bg": "linear-gradient(135deg, #F1F5F9 0%, #E2E8F0 100%)",
+            "border": "#94A3B8",
+            "accent": "#1E293B",
+        },
+        {
+            "icon": "✅",
+            "title": "2. Đơn Hợp Lệ (Sạch)",
+            "value": f"{tot_val:,} đơn",
+            "sub": f"Đạt {tot_val / max(1, tot_up) * 100:.1f}% tổng đơn tải lên",
+            "bg": "linear-gradient(135deg, #E0F2FE 0%, #BAE6FD 100%)",
+            "border": "#38BDF8",
+            "accent": "#0369A1",
+        },
+        {
+            "icon": "🚚",
+            "title": "3. Đơn Đã Xuất Kho",
+            "value": f"{tot_disp:,} đơn",
+            "sub": f"{tot_disp / max(1, tot_val) * 100:.1f}% đơn hợp lệ (Chưa xếp: {tot_unass})",
+            "bg": "linear-gradient(135deg, #EDE9FE 0%, #DDD6FE 100%)",
+            "border": "#A78BFA",
+            "accent": "#5B21B6",
+        },
+        {
+            "icon": "🎯",
+            "title": "4. Giao Thành Công (8:30–17:30)",
+            "value": f"{tot_succ:,} đơn",
+            "sub": f"{tot_succ / max(1, tot_disp) * 100:.1f}% xuất kho • {tot_succ / max(1, tot_up) * 100:.1f}% E2E",
+            "bg": "linear-gradient(135deg, #DCFCE7 0%, #BBF7D0 100%)",
+            "border": "#4ADE80",
+            "accent": "#15803D",
+        },
+    ]
+    _render_kpi_cards(funnel_cards, cols_per_row=4)
 
     fig_funnel = go.Figure(go.Funnel(
         y=["Tổng đơn tải lên", "Đơn hợp lệ", "Đơn đã xuất kho", "Đơn giao thành công"],
         x=[tot_up, tot_val, tot_disp, tot_succ],
         textinfo="value+percent initial+percent previous",
-        marker=dict(color=["#64748B", "#0284C7", "#2563EB", "#16A34A"]),
+        marker=dict(color=["#475569", "#0284C7", "#7C3AED", "#16A34A"]),
     ))
-    fig_funnel.update_layout(height=270, margin=dict(l=20, r=20, t=10, b=10))
+    fig_funnel.update_layout(height=260, margin=dict(l=20, r=20, t=10, b=10))
     st.plotly_chart(fig_funnel, use_container_width=True, key=f"funnel_{active_key}")
 
     # ------------------------------------------------------------------------
-    # BẢNG 2: PERFORMANCE KPI & CHI TIẾT TUYẾN
+    # BẢNG 2: PERFORMANCE KPI (8 THẺ Ô VUÔNG CHỮ TO MÀU SINH ĐỘNG)
     # ------------------------------------------------------------------------
     st.markdown(f"### 📊 Bảng 2: Performance KPI — `{active_key}`")
-    k1, k2, k3, k4, k5, k6 = st.columns(6)
-    k1.metric("Tổng Quãng Đường", f"{m['Tổng Km']:,.1f} km", delta=f"{m['Km / Đơn']} km/đơn", delta_color="off")
-    k2.metric("Tổng Giờ Chạy / Makespan", f"{m['Tổng Giờ Chạy (h)']} h", delta=f"Xong lúc {m['Makespan']}", delta_color="off")
-    k3.metric("Quy Mô Đội Xe", m["Số Xe / Chuyến"], delta=f"TB {m['Đơn TB / Chuyến']} đơn/chuyến", delta_color="off")
-    k4.metric("Lấp Đầy Tải / Thể Tích", f"{m['Lấp Đầy Tải (%)']}%", delta=f"Thể tích: {m['Lấp Đầy Thể Tích (%)']}%", delta_color="off")
-    k5.metric("Hỏa Tốc Đúng Hạn", m["Hỏa Tốc Đúng Hạn"], delta=f"CSL: {m['CSL Score']} điểm", delta_color="off")
-    k6.metric("Lợi Nhuận / Giải Trong", f"{m['Lợi Nhuận (VNĐ)']:,.0f} đ", delta=f"Thuật toán: {m['Thời Gian Giải (s)']}s", delta_color="off")
+    perf_cards = [
+        {
+            "icon": "🛣️",
+            "title": "Tổng Quãng Đường",
+            "value": f"{m['Tổng Km']:,.1f} km",
+            "sub": f"Trung bình {m['Km / Đơn']} km / đơn",
+            "bg": "linear-gradient(135deg, #EFF6FF 0%, #DBEAFE 100%)",
+            "border": "#60A5FA",
+            "accent": "#1D4ED8",
+        },
+        {
+            "icon": "⏱️",
+            "title": "Giờ Chạy & Makespan",
+            "value": f"{m['Tổng Giờ Chạy (h)']} giờ",
+            "sub": f"Chuyến cuối về kho lúc {m['Makespan']}",
+            "bg": "linear-gradient(135deg, #ECFEFF 0%, #CFFAFE 100%)",
+            "border": "#22D3EE",
+            "accent": "#0E7490",
+        },
+        {
+            "icon": "🚛",
+            "title": "Quy Mô Đội Xe Sử Dụng",
+            "value": m["Số Xe / Chuyến"],
+            "sub": f"Mật độ TB: {m['Đơn TB / Chuyến']} đơn / chuyến",
+            "bg": "linear-gradient(135deg, #F5F3FF 0%, #EDE9FE 100%)",
+            "border": "#8B5CF6",
+            "accent": "#6D28D9",
+        },
+        {
+            "icon": "📦",
+            "title": "Độ Lấp Đầy Đội Xe",
+            "value": f"{m['Lấp Đầy Tải (%)']}%",
+            "sub": f"Lấp đầy thể tích: {m['Lấp Đầy Thể Tích (%)']}%",
+            "bg": "linear-gradient(135deg, #FFFBEB 0%, #FEF3C7 100%)",
+            "border": "#FBBF24",
+            "accent": "#B45309",
+        },
+        {
+            "icon": "⚡",
+            "title": "Hỏa Tốc & Dịch Vụ (CSL)",
+            "value": f"{m['CSL Score']} điểm",
+            "sub": f"Hỏa tốc đúng hạn: {m['Hỏa Tốc Đúng Hạn']}",
+            "bg": "linear-gradient(135deg, #FFF1F2 0%, #FFE4E6 100%)",
+            "border": "#FB7185",
+            "accent": "#BE123C",
+        },
+        {
+            "icon": "💵",
+            "title": "Tổng Doanh Thu Cước",
+            "value": f"{m['Doanh Thu (VNĐ)']:,.0f} đ",
+            "sub": f"Lead time TB: {m['Lead Time TB (phút)']:.0f} phút",
+            "bg": "linear-gradient(135deg, #F0FDF4 0%, #DCFCE7 100%)",
+            "border": "#34D399",
+            "accent": "#047857",
+        },
+        {
+            "icon": "🧾",
+            "title": "Tổng Chi Phí Vận Hành",
+            "value": f"{m['Tổng Chi Phí (VNĐ)']:,.0f} đ",
+            "sub": f"Chi phí bình quân: {m['Chi Phí / Đơn (VNĐ)']:,.0f} đ/đơn",
+            "bg": "linear-gradient(135deg, #FFF7ED 0%, #FFEDD5 100%)",
+            "border": "#FB923C",
+            "accent": "#C2410C",
+        },
+        {
+            "icon": "🏆",
+            "title": "Lợi Nhuận Ròng Tuyến",
+            "value": f"{m['Lợi Nhuận (VNĐ)']:,.0f} đ",
+            "sub": f"Biên LN: {m['Biên LN (%)']}% • Giải trong {m['Thời Gian Giải (s)']}s",
+            "bg": "linear-gradient(135deg, #ECFDF5 0%, #A7F3D0 100%)",
+            "border": "#10B981",
+            "accent": "#065F46",
+        },
+    ]
+    _render_kpi_cards(perf_cards, cols_per_row=4)
 
     # ------------------------------------------------------------------------
     # BẢNG 3: HAI BẢN ĐỒ (PHÂN CỤM & TUYẾN ĐƯỜNG) + TIMELINE
@@ -490,7 +610,6 @@ def _render_dashboard(wh_row: dict):
     with st.expander(f"🕒 Xem Gantt Timeline & Bảng Tuyến Chi Tiết ({active_key})", expanded=False):
         if pack["routes"]:
             df_r_show = pd.DataFrame(pack["routes"])
-            # Map tên cột tương thích với render_dispatch_timeline
             tl_routes = df_r_show.rename(columns={
                 "Giờ Xuất": "Giờ Xuất Phát",
                 "Giờ Về": "Giờ Về Kho",
@@ -498,20 +617,20 @@ def _render_dashboard(wh_row: dict):
                 "Cụm": "Cụm Địa Lý",
                 "Lợi Nhuận (VNĐ)": "Lợi Nhuận Tuyến (VNĐ)",
             }).to_dict("records")
-            render_dispatch_timeline(tl_routes, pack["stops"], key_suffix=f"tl9_{active_key}")
+            render_dispatch_timeline(tl_routes, pack["stops"], key_suffix=f"tl6_{active_key}")
             st.dataframe(df_r_show, use_container_width=True, hide_index=True)
 
     # ------------------------------------------------------------------------
-    # BẢNG 4: SO SÁNH TỔNG HỢP 9 PHƯƠNG ÁN (ĐỘC LẬP VỚI DROPDOWN)
+    # BẢNG 4: SO SÁNH TỔNG HỢP 6 PHƯƠNG ÁN (BIỂU ĐỒ CỘT TRỰC QUAN)
     # ------------------------------------------------------------------------
     st.divider()
-    st.markdown("### 🏆 Bảng 4: So Sánh Tổng Hợp 9 Phương Án (3 Phân Cụm × 3 Phân Tuyến)")
+    st.markdown("### 🏆 Bảng 4: So Sánh Tổng Hợp 6 Phương Án (3 Phân Cụm × 2 Phân Tuyến)")
 
     w1, w2, w3, w4 = st.columns(4)
-    w_prof = w1.slider("⚖️ Trọng số Lợi nhuận:", 0.0, 1.0, 0.30, 0.05, key="m9_w_prof")
-    w_csl = w2.slider("⚖️ Trọng số CSL (Dịch vụ KH):", 0.0, 1.0, 0.30, 0.05, key="m9_w_csl")
-    w_km = w3.slider("⚖️ Trọng số Tiết kiệm Km:", 0.0, 1.0, 0.20, 0.05, key="m9_w_km")
-    w_fill = w4.slider("⚖️ Trọng số Lấp đầy tải:", 0.0, 1.0, 0.20, 0.05, key="m9_w_fill")
+    w_prof = w1.slider("⚖️ Trọng số Lợi nhuận:", 0.0, 1.0, 0.30, 0.05, key="m6_w_prof")
+    w_csl = w2.slider("⚖️ Trọng số CSL (Dịch vụ KH):", 0.0, 1.0, 0.30, 0.05, key="m6_w_csl")
+    w_km = w3.slider("⚖️ Trọng số Tiết kiệm Km:", 0.0, 1.0, 0.20, 0.05, key="m6_w_km")
+    w_fill = w4.slider("⚖️ Trọng số Lấp đầy tải:", 0.0, 1.0, 0.20, 0.05, key="m6_w_fill")
 
     raw_summary_df = pd.DataFrame([store[k]["metrics"] for k in available_keys])
     ranked_df = compute_weighted_ranking(
@@ -519,7 +638,7 @@ def _render_dashboard(wh_row: dict):
     )
 
     disp_cols = [
-        "Hạng", "Điểm KPI", "Phương Án", "Đơn Thành Công", "Tỷ Lệ Thành Công (%)",
+        "Hạng", "Điểm KPI", "Phương Án", "Đơn Thành Công", "Đơn Chưa Xếp", "Tỷ Lệ Thành Công (%)",
         "Tổng Km", "Km / Đơn", "Tổng Giờ Chạy (h)", "Makespan", "Số Xe / Chuyến",
         "Lấp Đầy Tải (%)", "Hỏa Tốc Đúng Hạn", "CSL Score",
         "Doanh Thu (VNĐ)", "Tổng Chi Phí (VNĐ)", "Lợi Nhuận (VNĐ)", "Biên LN (%)",
@@ -528,7 +647,7 @@ def _render_dashboard(wh_row: dict):
     show_df = ranked_df[[c for c in disp_cols if c in ranked_df.columns]]
 
     max_cols = [c for c in ("Điểm KPI", "Đơn Thành Công", "Tỷ Lệ Thành Công (%)", "Lấp Đầy Tải (%)", "CSL Score", "Lợi Nhuận (VNĐ)", "Biên LN (%)") if c in show_df.columns]
-    min_cols = [c for c in ("Tổng Km", "Km / Đơn", "Tổng Chi Phí (VNĐ)", "Chi Phí / Đơn (VNĐ)", "Thời Gian Giải (s)") if c in show_df.columns]
+    min_cols = [c for c in ("Đơn Chưa Xếp", "Tổng Km", "Km / Đơn", "Tổng Chi Phí (VNĐ)", "Chi Phí / Đơn (VNĐ)", "Thời Gian Giải (s)") if c in show_df.columns]
 
     styled_df = (
         show_df.style
@@ -551,37 +670,68 @@ def _render_dashboard(wh_row: dict):
     )
     st.dataframe(styled_df, use_container_width=True, hide_index=True)
 
-    # Heatmap 3x3 & Biểu đồ cột so sánh trực quan
-    h_col, b_col = st.columns([1.1, 1.3])
-    with h_col:
-        hm_metric = st.selectbox(
-            "🔥 Chỉ số hiển thị Heatmap 3×3:",
-            ["Điểm KPI", "Lợi Nhuận (VNĐ)", "Tổng Km", "CSL Score", "Tỷ Lệ Thành Công (%)", "Lấp Đầy Tải (%)"],
-            key="m9_hm_metric",
-        )
-        piv = ranked_df.pivot(index="Phân Cụm", columns="Phân Tuyến", values=hm_metric)
-        piv = piv.reindex(index=[c for c in CLUSTER_METHODS if c in piv.index], columns=[r for r in ROUTING_METHODS if r in piv.columns])
-        fig_hm = px.imshow(
-            piv, text_auto=True, aspect="auto",
-            color_continuous_scale="RdYlGn_r" if hm_metric == "Tổng Km" else "RdYlGn",
-            title=f"Ma Trận 3×3: {hm_metric}",
-        )
-        fig_hm.update_layout(height=340, margin=dict(l=10, r=10, t=40, b=10))
-        st.plotly_chart(fig_hm, use_container_width=True, key="m9_heatmap")
+    st.markdown("#### 📊 Biểu Đồ Cột Trực Quan So Sánh 6 Phương Án")
+    chart_metric = st.selectbox(
+        "🔎 Chọn chỉ số hiển thị trên biểu đồ cột:",
+        [
+            "Điểm KPI",
+            "Lợi Nhuận (VNĐ)",
+            "Tổng Chi Phí (VNĐ)",
+            "Tổng Km",
+            "CSL Score",
+            "Tỷ Lệ Thành Công (%)",
+            "Lấp Đầy Tải (%)",
+        ],
+        key="m6_bar_metric",
+    )
 
-    with b_col:
-        fig_bar = px.bar(
-            ranked_df, x="Phương Án", y="Lợi Nhuận (VNĐ)", color="Phân Cụm",
-            text="Điểm KPI", title="So Sánh Lợi Nhuận & Điểm KPI Tổng Hợp",
-        )
-        fig_bar.update_traces(texttemplate="KPI: %{text}", textposition="outside")
-        fig_bar.update_layout(height=395, margin=dict(l=10, r=10, t=40, b=10), xaxis_tickangle=-25)
-        st.plotly_chart(fig_bar, use_container_width=True, key="m9_bar_chart")
+    chart_df = ranked_df.sort_values(chart_metric, ascending=(chart_metric in ("Tổng Km", "Tổng Chi Phí (VNĐ)")))
+    is_money = "VNĐ" in chart_metric
+    text_fmt = "%{y:,.0f}" if is_money else "%{y:,.1f}"
+
+    fig_bar = px.bar(
+        chart_df,
+        x="Phương Án",
+        y=chart_metric,
+        color="Phân Cụm",
+        text=chart_metric,
+        color_discrete_map={
+            "Gán cứng": "#3B82F6",
+            "Theo thời gian": "#10B981",
+            "K-Medoids": "#F59E0B",
+        },
+        title=f"So Sánh 6 Phương Án Theo Chỉ Số: {chart_metric}",
+    )
+    fig_bar.update_traces(
+        texttemplate=text_fmt,
+        textposition="outside",
+        marker_line_color="#1E293B",
+        marker_line_width=1,
+    )
+    mean_val = float(chart_df[chart_metric].mean())
+    fig_bar.add_hline(
+        y=mean_val,
+        line_dash="dash",
+        line_color="#EF4444",
+        annotation_text=f"Trung bình: {mean_val:,.1f}",
+        annotation_position="top left",
+    )
+    fig_bar.update_layout(
+        height=440,
+        plot_bgcolor="#F8FAFC",
+        paper_bgcolor="white",
+        xaxis_title="Tổ hợp Phương án (Phân cụm × Phân tuyến)",
+        yaxis_title=chart_metric,
+        xaxis_tickangle=-15,
+        legend_title="Nhóm Phân Cụm",
+        margin=dict(l=20, r=20, t=55, b=20),
+    )
+    st.plotly_chart(fig_bar, use_container_width=True, key="m6_clean_bar_chart")
 
     st.download_button(
-        label="⬇️ Xuất Báo Cáo So Sánh 9 Phương Án (.xlsx)",
-        data=_export_9_methods_excel(ranked_df.to_dict("records"), pack["routes"], pack["stops"]),
-        file_name=f"SO_SANH_9_PHUONG_AN_{dt.date.today().strftime('%Y%m%d')}.xlsx",
+        label="⬇️ Xuất Báo Cáo So Sánh 6 Phương Án (.xlsx)",
+        data=_export_6_methods_excel(ranked_df.to_dict("records"), pack["routes"], pack["stops"]),
+        file_name=f"SO_SANH_6_PHUONG_AN_{dt.date.today().strftime('%Y%m%d')}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
         use_container_width=True,
@@ -589,13 +739,13 @@ def _render_dashboard(wh_row: dict):
 
 
 # ============================================================================
-# 🚀 5. ĐIỂM VÀO CHÍNH CỦA TAB 3 (GIỮ NGUYÊN TÊN HÀM CHO APP.PY)
+# 🚀 5. ĐIỂM VÀO CHÍNH CỦA TAB 3
 # ============================================================================
 def render_routing_engine_tab():
-    st.header("🚛 Module 3: Đánh Giá & So Sánh 9 Phương Án Định Tuyến (3 Phân Cụm × 3 Phân Tuyến)")
+    st.header("🚛 Module 3: Đánh Giá & So Sánh 6 Phương Án Định Tuyến (3 Phân Cụm × 2 Phân Tuyến)")
     st.caption(
         "⚖️ *Nguyên tắc chơi trên cùng một sân: Dùng chung ma trận khoảng cách OSRM, vận tốc theo thứ trong tuần, "
-        "ràng buộc hàng về theo mẻ và Lớp đánh giá chung (Common Evaluator) đẩy đơn rớt sang Thuê ngoài.*"
+        "ràng buộc hàng về theo mẻ và Lớp đánh giá chung (Common Evaluator) trên toàn bộ đội xe nội bộ.*"
     )
 
     loaded = _load_shared_inputs()
@@ -615,7 +765,7 @@ def render_routing_engine_tab():
                 )
                 full_dist_mat = fetch_osrm_matrix_cached(tuple(all_coords))
 
-            run_9_methods_matrix(
+            run_6_methods_matrix(
                 df_ord=df_ord,
                 full_dist_mat=full_dist_mat,
                 wh_lat=float(wh_row["LAT"]),
@@ -625,8 +775,7 @@ def render_routing_engine_tab():
                 total_uploaded=total_uploaded,
                 selected_only=selected_combo if run_one else None,
             )
-            # Đồng bộ cờ trạng thái cho Sidebar của app.py
-            first_pack = next(iter(st.session_state["matrix_9_results"].values()))
+            first_pack = next(iter(st.session_state["matrix_6_results"].values()))
             st.session_state["m3_view"] = {
                 "res": {"ok": True, "routes": first_pack["routes"]}
             }
@@ -637,7 +786,7 @@ def render_routing_engine_tab():
             st.error(f"🌐 Lỗi kết nối máy chủ OSRM: {net_err}")
             return
         except Exception as e:
-            st.error(f"❌ Lỗi thực thi ma trận 9 phương án: {e}")
+            st.error(f"❌ Lỗi thực thi ma trận 6 phương án: {e}")
             return
 
     _render_dashboard(wh_row)
