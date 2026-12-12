@@ -1,148 +1,20 @@
-# -*- coding: utf-8 -*-
-import os
-import sys
-import streamlit as st
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-from modules.utils_master import build_excel_bytes, clear_session_and_caches, free_memory, get_rss_mb
-from modules.fleet_master import render_fleet_input_section
-from modules.warehouse_master import render_warehouse_input_section
-from modules.product_master import render_product_input_section
-from modules.orders_master import render_orders_input_section
-
-from modules2.orders_solving import render_orders_solving_tab
-from modules2.pre_routing import render_pre_routing_tab
-
-from modules3.routing_engine import render_routing_engine_tab
-
-st.set_page_config(
-    page_title="Smart Logistics - Transportation Hub",
-    page_icon="🚛",
-    layout="wide",
-    initial_sidebar_state="expanded"
+# Hiển thị tiêu đề chính & tên tác giả Phạm Minh Thái
+st.markdown(
+    """
+    <div style="display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap;">
+        <h1 style="margin-bottom: 0;">🌐 Hệ Thống Quản Trị & Tối Ưu Vận Tải Thông Minh</h1>
+        <span style="font-size: 15px; font-weight: 600; color: #1E40AF; background: #EFF6FF; padding: 4px 12px; border-radius: 999px; border: 1px solid #BFDBFE;">
+            👤 Tác giả: Phạm Minh Thái
+        </span>
+    </div>
+    """,
+    unsafe_allow_html=True,
 )
+st.caption("Khai báo dữ liệu nền (Tab 1) ➔ Phân tích nhu cầu & vận tốc (Tab 2) ➔ Phân cụm & Tối ưu định tuyến 9 phương án (Tab 3).")
 
-MASTER_MODULES = [
-    ("fleet_final_df", "🚚 1. Hạm đội xe", "DIM_VEHICLE"),
-    ("wh_final_df",    "🏭 2. Kho bãi",    "DIM_WAREHOUSE"),
-    ("prod_final_df",  "📦 3. Sản phẩm",   "DIM_PRODUCT"),
-    ("ord_final_df",   "🧾 4. Đơn hàng",   "DIM_ORDERS"),
-]
-
-def render_sidebar():
-    with st.sidebar:
-        st.title("🚛 Smart Logistics")
-        st.caption("Hệ thống chuẩn hóa dữ liệu & Tối ưu vận tải")
-        st.divider()
-
-        # 1. Trạng thái dữ liệu nền (modules)
-        st.markdown("### 📊 1. Dữ liệu đầu vào")
-        use_prod = st.session_state.get("use_product_master", True)
-        ready_count = 0
-
-        for state_key, label, _ in MASTER_MODULES:
-            if state_key == "prod_final_df" and not use_prod:
-                st.success(f"**{label}**: Bỏ qua (Nhập trực tiếp trên đơn)")
-                ready_count += 1
-                continue
-
-            df = st.session_state.get(state_key)
-            if df is not None and not df.empty:
-                valid_rows = (df["KIỂM_TRA"] == "✅ Hợp lệ").sum() if "KIỂM_TRA" in df.columns else len(df)
-                st.success(f"**{label}**: {valid_rows}/{len(df)} hợp lệ")
-                ready_count += 1
-            else:
-                st.info(f"**{label}**: Chưa có dữ liệu")
-
-        # 2. Trạng thái tham số định tuyến (modules2)
-        st.markdown("### ⚙️ 2. Tham số Pre-Routing")
-        pr_cfg = st.session_state.get("pre_routing_config")
-        if pr_cfg:
-            spd_cnt = len(pr_cfg.get("fleet_speed_matrix", []))
-            st.success(f"**Cấu hình vận tải**: Đã lưu ({spd_cnt} xe)")
-        else:
-            st.info("**Cấu hình vận tải**: Chưa thiết lập")
-
-        # 3. Trạng thái tối ưu định tuyến (modules3)
-        st.markdown("### 🚛 3. Kết quả định tuyến")
-        m3_view = st.session_state.get("m3_view")
-        if m3_view and m3_view.get("res", {}).get("ok"):
-            num_routes = len(m3_view["res"].get("routes", []))
-            st.success(f"**Lộ trình OR-Tools**: {num_routes} tuyến đã tối ưu")
-        else:
-            st.info("**Lộ trình OR-Tools**: Chưa chạy")
-
-        total_steps = len(MASTER_MODULES) + 2
-        current_progress = (
-            ready_count
-            + (1 if pr_cfg else 0)
-            + (1 if (m3_view and m3_view.get("res", {}).get("ok")) else 0)
-        ) / total_steps
-        st.progress(current_progress)
-        st.divider()
-
-        sheets = {
-            sheet_name: st.session_state[state_key]
-            for state_key, _, sheet_name in MASTER_MODULES
-            if st.session_state.get(state_key) is not None and not st.session_state[state_key].empty
-        }
-        if sheets:
-            st.markdown("### 📦 Xuất dữ liệu tổng hợp")
-            st.download_button(
-                label="⬇️ Tải Toàn Bộ Master Data (.xlsx)",
-                data=build_excel_bytes(sheets, drop_cols=("KIỂM_TRA", "TRẠNG_THÁI_GEOCODE")),
-                file_name="LOGISTICS_MASTER_DATA.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True,
-                type="primary"
-            )
-            del sheets
-
-        st.divider()
-        rss = get_rss_mb()
-        if rss is not None:
-            st.caption(f"🧠 RAM tiến trình hiện tại: **{rss:,.0f} MB**")
-        if st.button("🗑️ Xóa toàn bộ phiên & dọn RAM", use_container_width=True):
-            clear_session_and_caches()
-            st.rerun()
-
-def main():
-    render_sidebar()
-
-    st.title("🌐 Hệ Thống Quản Trị & Tối Ưu Vận Tải Thông Minh")
-    st.caption("Khai báo dữ liệu nền (Tab 1) ➔ Phân tích nhu cầu & vận tốc (Tab 2) ➔ Phân cụm Pie-Cake & Chạy tối ưu OR-Tools (Tab 3).")
-
-    tab_input, tab_prerouting, tab_routing = st.tabs([
-        "📥 Tab 1: Khai báo dữ liệu đầu vào",
-        "🧩 Tab 2: Phân tích đơn hàng & Pre-Routing",
-        "🚛 Tab 3: Tối ưu định tuyến (OR-Tools)"
-    ])
-
-    with tab_input:
-        with st.expander("🚚 BƯỚC 1: KHAI BÁO HẠM ĐỘI XE (FLEET MASTER DATA)", expanded=True):
-            render_fleet_input_section()
-
-        with st.expander("🏭 BƯỚC 2: KHAI BÁO KHO BÃI & TỌA ĐỘ (WAREHOUSE MASTER DATA)", expanded=True):
-            render_warehouse_input_section()
-
-        with st.expander("📦 BƯỚC 3: KHAI BÁO DANH MỤC SẢN PHẨM (PRODUCT MASTER DATA)", expanded=True):
-            render_product_input_section()
-
-        with st.expander("🧾 BƯỚC 4: KHAI BÁO DANH SÁCH ĐƠN HÀNG (ORDERS MASTER DATA)", expanded=True):
-            render_orders_input_section()
-
-    with tab_prerouting:
-        with st.expander("📊 PHẦN 1: PHÂN TÍCH CƠ CẤU ĐƠN HÀNG (ORDERS SOLVING)", expanded=True):
-            render_orders_solving_tab()
-
-        with st.expander("⚙️ PHẦN 2: QUY ĐỊNH VẬN TẢI & VẬN TỐC CƠ SỞ (PRE-ROUTING)", expanded=True):
-            render_pre_routing_tab()
-
-    with tab_routing:
-        render_routing_engine_tab()
-
-    free_memory()
-
-if __name__ == "__main__":
-    main()
+# Tên 3 Tab (đã bỏ "(OR-Tools)" ở Tab 3)
+tab1, tab2, tab3 = st.tabs([
+    "📥 Tab 1: Khai báo dữ liệu đầu vào",
+    "🧩 Tab 2: Phân tích đơn hàng & Pre-Routing",
+    "🚛 Tab 3: Tối ưu định tuyến",
+])
