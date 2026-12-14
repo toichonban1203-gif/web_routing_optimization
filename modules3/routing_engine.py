@@ -9,10 +9,12 @@ import requests
 import streamlit as st
 from modules.utils_master import parse_num, free_memory, to_float_series
 from modules3.matrix_runner import (
+    NO_CLUSTER_LABEL,
     CLUSTER_METHODS,
+    ALL_CLUSTER_OPTIONS,
     ROUTING_METHODS,
     VALID_COMBO_KEYS,
-    run_6_methods_matrix,
+    run_methods_matrix,
     compute_weighted_ranking,
 )
 from modules3.routing_timeline import render_dispatch_timeline, _fetch_osrm_road_geometry, ROUTE_PALETTE
@@ -120,7 +122,7 @@ def _get_batch_ready_min(batch_id: str, batch_window: str = "") -> float:
 
 @st.cache_data(ttl=1800, max_entries=3, show_spinner=False)
 def fetch_osrm_matrix_cached(coords_tuple: tuple, chunk_size: int = 45) -> np.ndarray:
-    """Tính ma trận khoảng cách OSRM một lần duy nhất cho toàn bộ điểm, cache lại cho cả 6 phương án."""
+    """Tính ma trận khoảng cách OSRM một lần duy nhất cho toàn bộ điểm."""
     n = len(coords_tuple)
     dist_km = np.zeros((n, n), dtype=np.float64)
     coords = [f"{lng:.6f},{lat:.6f}" for lat, lng in coords_tuple]
@@ -191,10 +193,23 @@ def _load_shared_inputs():
 
 
 # ============================================================================
-# ⚙️ 2. CẤU HÌNH SÂN CHƠI CHUNG & THAM SỐ 6 PHƯƠNG ÁN
+# ⚙️ 2. CẤU HÌNH SÂN CHƠI CHUNG & LỰA CHỌN CÓ / KHÔNG PHÂN CỤM
 # ============================================================================
-def _render_shared_config(pr_cfg: dict, df_veh: pd.DataFrame) -> tuple[dict, tuple[str, str], bool, bool]:
-    st.markdown("### ⚙️ 1. Cấu Hình Sân Chơi Chung (Áp dụng đồng nhất cho cả 6 phương án)")
+def _render_shared_config(pr_cfg: dict, df_veh: pd.DataFrame) -> tuple[dict, list[tuple[str, str]], bool]:
+    st.markdown("### ⚙️ 1. Cấu Hình Sân Chơi Chung & Chế Độ Phân Cụm")
+
+    # Thanh chọn chế độ Có phân cụm hay Không phân cụm nổi bật
+    cluster_mode = st.radio(
+        "🧩 Chế độ gom cụm trước khi định tuyến:",
+        [
+            "✅ Có phân cụm (6 phương án: Gán cứng / Theo thời gian / K-Medoids × NN / OR-Tools)",
+            "⚡ Không phân cụm (2 phương án: Chạy thẳng toàn bộ đơn trong mẻ với NN / OR-Tools)",
+        ],
+        index=0,
+        horizontal=True,
+        key="m6_cluster_mode_toggle",
+    )
+    use_clustering = cluster_mode.startswith("✅")
 
     c1, c2, c3, c4 = st.columns([1.3, 1.2, 1.2, 1.2])
     run_date = c1.date_input(
@@ -222,7 +237,10 @@ def _render_shared_config(pr_cfg: dict, df_veh: pd.DataFrame) -> tuple[dict, tup
     k1, k2, k3, k4 = st.columns([1.1, 1.1, 1.1, 1.4])
     moto_cap = k1.number_input("🏍️ Tối đa đơn/Xe máy:", min_value=10, max_value=200, value=60, step=5, key="m6_moto_cap")
     van_cap = k2.number_input("🚐 Tối đa đơn/Xe Van:", min_value=20, max_value=400, value=120, step=10, key="m6_van_cap")
-    angle_weight = k3.slider("🥧 Trọng số góc Pie-Cake:", 0.0, 1.0, 0.65, 0.05, key="m6_angle_w")
+    angle_weight = k3.slider(
+        "🥧 Trọng số góc Pie-Cake:", 0.0, 1.0, 0.65, 0.05,
+        disabled=not use_clustering, key="m6_angle_w"
+    )
     seed = k4.number_input("🎲 Seed cố định (Reproducible):", min_value=1, max_value=9999, value=42, step=1, key="m6_seed")
 
     t1, t2, t3, t4 = st.columns([1.1, 1.1, 1.1, 1.6])
@@ -235,17 +253,18 @@ def _render_shared_config(pr_cfg: dict, df_veh: pd.DataFrame) -> tuple[dict, tup
         index=0, horizontal=True, key="m6_fc_mode"
     ) == "Tính 1 lần / Ngày"
 
-    with st.expander("📍 Bảng ánh xạ Quận/Huyện cho phương pháp Gán cứng (Tùy chỉnh)", expanded=False):
-        st.caption("Các địa chỉ không khớp từ khóa Quận/Huyện sẽ tự động gán về tâm cụm gần nhất.")
-        edited_dist_df = st.data_editor(
-            DEFAULT_DISTRICT_MAP_DF, num_rows="dynamic", use_container_width=True, key="m6_district_editor"
-        )
-
-    district_map = {
-        str(r["Từ khóa Quận/Huyện"]).strip().lower(): str(r["Tên Cụm"]).strip()
-        for _, r in edited_dist_df.iterrows()
-        if str(r.get("Từ khóa Quận/Huyện") or "").strip() and str(r.get("Tên Cụm") or "").strip()
-    }
+    district_map = {}
+    if use_clustering:
+        with st.expander("📍 Bảng ánh xạ Quận/Huyện cho phương pháp Gán cứng (Tùy chỉnh)", expanded=False):
+            st.caption("Các địa chỉ không khớp từ khóa Quận/Huyện sẽ tự động gán về tâm cụm gần nhất.")
+            edited_dist_df = st.data_editor(
+                DEFAULT_DISTRICT_MAP_DF, num_rows="dynamic", use_container_width=True, key="m6_district_editor"
+            )
+        district_map = {
+            str(r["Từ khóa Quận/Huyện"]).strip().lower(): str(r["Tên Cụm"]).strip()
+            for _, r in edited_dist_df.iterrows()
+            if str(r.get("Từ khóa Quận/Huyện") or "").strip() and str(r.get("Tên Cụm") or "").strip()
+        }
 
     spd_matrix = pr_cfg.get("fleet_speed_matrix", [])
     base_lookup = {}
@@ -290,13 +309,22 @@ def _render_shared_config(pr_cfg: dict, df_veh: pd.DataFrame) -> tuple[dict, tup
     }
 
     st.divider()
-    b1, b2, b3, b4 = st.columns([1.3, 1.3, 1.4, 1.6])
-    sel_c = b1.selectbox("Chọn Phân cụm:", CLUSTER_METHODS, index=2, key="m6_pick_c")
-    sel_r = b2.selectbox("Chọn Phân tuyến:", ROUTING_METHODS, index=1, key="m6_pick_r")
-    run_one = b3.button("▶️ Chạy riêng phương án đang chọn", use_container_width=True, key="btn_run_1_method")
-    run_all = b4.button("🚀 Chạy cả 6 phương án (3 × 2)", type="primary", use_container_width=True, key="btn_run_6_methods")
+    if use_clustering:
+        b1, b2, b3, b4 = st.columns([1.3, 1.3, 1.4, 1.6])
+        sel_c = b1.selectbox("Chọn Phân cụm:", CLUSTER_METHODS, index=2, key="m6_pick_c")
+        sel_r = b2.selectbox("Chọn Phân tuyến:", ROUTING_METHODS, index=1, key="m6_pick_r")
+        run_one = b3.button("▶️ Chạy riêng 1 phương án", use_container_width=True, key="btn_run_1_method")
+        run_all = b4.button("🚀 Chạy cả 6 phương án (Có phân cụm)", type="primary", use_container_width=True, key="btn_run_all_methods")
+        combos_to_run = [(c, r) for c in CLUSTER_METHODS for r in ROUTING_METHODS] if run_all else [(sel_c, sel_r)]
+    else:
+        b1, b2, b3 = st.columns([1.4, 1.5, 1.7])
+        sel_r = b1.selectbox("Chọn thuật toán Phân tuyến:", ROUTING_METHODS, index=1, key="m6_pick_r_nocl")
+        run_one = b2.button("▶️ Chạy riêng 1 thuật toán", use_container_width=True, key="btn_run_1_nocl")
+        run_all = b3.button("⚡ Chạy cả 2 phương án (Không phân cụm)", type="primary", use_container_width=True, key="btn_run_all_nocl")
+        combos_to_run = [(NO_CLUSTER_LABEL, r) for r in ROUTING_METHODS] if run_all else [(NO_CLUSTER_LABEL, sel_r)]
 
-    return cfg, (sel_c, sel_r), run_one, run_all
+    triggered = run_one or run_all
+    return cfg, combos_to_run, triggered, run_all
 
 
 # ============================================================================
@@ -326,7 +354,7 @@ def _render_two_maps(stops_list: list, routes_list: list, wh_row: dict, combo_ke
     col_left, col_right = st.columns(2)
 
     with col_left:
-        st.markdown("##### 🧩 Bản Đồ Phân Cụm")
+        st.markdown("##### 🧩 Bản Đồ Phân Cụm / Vùng Phục Vụ")
         fig_cl = go.Figure()
         fig_cl.add_trace(go.Scattermap(
             lat=[wh_lat], lon=[wh_lng], mode="markers+text",
@@ -335,7 +363,7 @@ def _render_two_maps(stops_list: list, routes_list: list, wh_row: dict, combo_ke
         ))
         is_piecake = "K-Medoids" in combo_key
         for idx, (cl_lbl, grp) in enumerate(df_s.groupby("Cụm", sort=False)):
-            color = ROUTE_PALETTE[idx % len(ROUTE_PALETTE)]
+            color = "#8B5CF6" if combo_key.startswith(NO_CLUSTER_LABEL) else ROUTE_PALETTE[idx % len(ROUTE_PALETTE)]
             if is_piecake:
                 fig_cl.add_trace(go.Scattermap(
                     lat=[wh_lat, float(grp["LAT"].mean())],
@@ -423,13 +451,13 @@ def _render_two_maps(stops_list: list, routes_list: list, wh_row: dict, combo_ke
 
 
 # ============================================================================
-# 📊 4. HIỂN THỊ BẢNG 1–3 (THẺ KPI Ô VUÔNG) & BẢNG 4 (BIỂU ĐỒ CỘT 6 PHƯƠNG ÁN)
+# 📊 4. HIỂN THỊ BẢNG 1–3 (THẺ KPI Ô VUÔNG) & BẢNG 4 (BIỂU ĐỒ CỘT TRỰC QUAN)
 # ============================================================================
 @st.cache_data(max_entries=2, ttl=600, show_spinner=False)
-def _export_6_methods_excel(summary_records: list, active_routes: list, active_stops: list) -> bytes:
+def _export_methods_excel(summary_records: list, active_routes: list, active_stops: list) -> bytes:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-        pd.DataFrame(summary_records).to_excel(writer, sheet_name="SO_SANH_6_PHUONG_AN", index=False)
+        pd.DataFrame(summary_records).to_excel(writer, sheet_name="SO_SANH_PHUONG_AN", index=False)
         if active_routes:
             pd.DataFrame(active_routes).to_excel(writer, sheet_name="CHI_TIET_TUYEN_DANG_CHON", index=False)
         if active_stops:
@@ -450,7 +478,7 @@ def _render_dashboard(wh_row: dict):
 
     st.divider()
     available_keys = [
-        f"{c} × {r}" for c in CLUSTER_METHODS for r in ROUTING_METHODS if f"{c} × {r}" in store
+        f"{c} × {r}" for c in ALL_CLUSTER_OPTIONS for r in ROUTING_METHODS if f"{c} × {r}" in store
     ]
     active_key = st.selectbox(
         "🎯 Chọn phương án xem chi tiết (Bảng 1 ➔ Bảng 3):",
@@ -621,10 +649,10 @@ def _render_dashboard(wh_row: dict):
             st.dataframe(df_r_show, use_container_width=True, hide_index=True)
 
     # ------------------------------------------------------------------------
-    # BẢNG 4: SO SÁNH TỔNG HỢP 6 PHƯƠNG ÁN (BIỂU ĐỒ CỘT TRỰC QUAN)
+    # BẢNG 4: SO SÁNH TỔNG HỢP CÁC PHƯƠNG ÁN ĐÃ CHẠY (CÓ & KHÔNG PHÂN CỤM)
     # ------------------------------------------------------------------------
     st.divider()
-    st.markdown("### 🏆 Bảng 4: So Sánh Tổng Hợp 6 Phương Án (3 Phân Cụm × 2 Phân Tuyến)")
+    st.markdown(f"### 🏆 Bảng 4: So Sánh Tổng Hợp Các Phương Án ({len(available_keys)} Phương Án Đã Chạy)")
 
     w1, w2, w3, w4 = st.columns(4)
     w_prof = w1.slider("⚖️ Trọng số Lợi nhuận:", 0.0, 1.0, 0.30, 0.05, key="m6_w_prof")
@@ -670,7 +698,7 @@ def _render_dashboard(wh_row: dict):
     )
     st.dataframe(styled_df, use_container_width=True, hide_index=True)
 
-    st.markdown("#### 📊 Biểu Đồ Cột Trực Quan So Sánh 6 Phương Án")
+    st.markdown("#### 📊 Biểu Đồ Cột Trực Quan So Sánh Các Phương Án")
     chart_metric = st.selectbox(
         "🔎 Chọn chỉ số hiển thị trên biểu đồ cột:",
         [
@@ -696,11 +724,12 @@ def _render_dashboard(wh_row: dict):
         color="Phân Cụm",
         text=chart_metric,
         color_discrete_map={
+            NO_CLUSTER_LABEL: "#8B5CF6",
             "Gán cứng": "#3B82F6",
             "Theo thời gian": "#10B981",
             "K-Medoids": "#F59E0B",
         },
-        title=f"So Sánh 6 Phương Án Theo Chỉ Số: {chart_metric}",
+        title=f"So Sánh Các Phương Án Theo Chỉ Số: {chart_metric}",
     )
     fig_bar.update_traces(
         texttemplate=text_fmt,
@@ -720,18 +749,18 @@ def _render_dashboard(wh_row: dict):
         height=440,
         plot_bgcolor="#F8FAFC",
         paper_bgcolor="white",
-        xaxis_title="Tổ hợp Phương án (Phân cụm × Phân tuyến)",
+        xaxis_title="Tổ hợp Phương án (Chế độ Phân cụm × Thuật toán Phân tuyến)",
         yaxis_title=chart_metric,
         xaxis_tickangle=-15,
-        legend_title="Nhóm Phân Cụm",
+        legend_title="Chế độ Phân Cụm",
         margin=dict(l=20, r=20, t=55, b=20),
     )
     st.plotly_chart(fig_bar, use_container_width=True, key="m6_clean_bar_chart")
 
     st.download_button(
-        label="⬇️ Xuất Báo Cáo So Sánh 6 Phương Án (.xlsx)",
-        data=_export_6_methods_excel(ranked_df.to_dict("records"), pack["routes"], pack["stops"]),
-        file_name=f"SO_SANH_6_PHUONG_AN_{dt.date.today().strftime('%Y%m%d')}.xlsx",
+        label="⬇️ Xuất Báo Cáo So Sánh Các Phương Án (.xlsx)",
+        data=_export_methods_excel(ranked_df.to_dict("records"), pack["routes"], pack["stops"]),
+        file_name=f"SO_SANH_PHUONG_AN_{dt.date.today().strftime('%Y%m%d')}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
         use_container_width=True,
@@ -742,7 +771,7 @@ def _render_dashboard(wh_row: dict):
 # 🚀 5. ĐIỂM VÀO CHÍNH CỦA TAB 3
 # ============================================================================
 def render_routing_engine_tab():
-    st.header("🚛 Module 3: Đánh Giá & So Sánh 6 Phương Án Định Tuyến (3 Phân Cụm × 2 Phân Tuyến)")
+    st.header("🚛 Module 3: Đánh Giá & So Sánh Phương Án Định Tuyến (Có & Không Phân Cụm)")
     st.caption(
         "⚖️ *Nguyên tắc chơi trên cùng một sân: Dùng chung ma trận khoảng cách OSRM, vận tốc theo thứ trong tuần, "
         "ràng buộc hàng về theo mẻ và Lớp đánh giá chung (Common Evaluator) trên toàn bộ đội xe nội bộ.*"
@@ -755,9 +784,9 @@ def render_routing_engine_tab():
     wh_row = df_wh.iloc[0].to_dict()
 
     pr_cfg = st.session_state.get("pre_routing_config", {})
-    cfg, selected_combo, run_one, run_all = _render_shared_config(pr_cfg, df_veh)
+    cfg, combos_to_run, triggered, run_all = _render_shared_config(pr_cfg, df_veh)
 
-    if run_one or run_all:
+    if triggered:
         try:
             with st.spinner("🌐 Đang đồng bộ ma trận khoảng cách OSRM dùng chung cho toàn bộ điểm..."):
                 all_coords = [(float(wh_row["LAT"]), float(wh_row["LNG"]))] + list(
@@ -765,7 +794,7 @@ def render_routing_engine_tab():
                 )
                 full_dist_mat = fetch_osrm_matrix_cached(tuple(all_coords))
 
-            run_6_methods_matrix(
+            run_methods_matrix(
                 df_ord=df_ord,
                 full_dist_mat=full_dist_mat,
                 wh_lat=float(wh_row["LAT"]),
@@ -773,7 +802,7 @@ def render_routing_engine_tab():
                 vehicles_base=cfg["vehicles_base"],
                 cfg=cfg,
                 total_uploaded=total_uploaded,
-                selected_only=selected_combo if run_one else None,
+                combos_to_run=combos_to_run,
             )
             first_pack = next(iter(st.session_state["matrix_6_results"].values()))
             st.session_state["m3_view"] = {
@@ -786,7 +815,7 @@ def render_routing_engine_tab():
             st.error(f"🌐 Lỗi kết nối máy chủ OSRM: {net_err}")
             return
         except Exception as e:
-            st.error(f"❌ Lỗi thực thi ma trận 6 phương án: {e}")
+            st.error(f"❌ Lỗi thực thi ma trận phương án: {e}")
             return
 
     _render_dashboard(wh_row)
