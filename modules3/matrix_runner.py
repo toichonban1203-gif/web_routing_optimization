@@ -8,9 +8,11 @@ from modules3.clustering import cluster_hard_admin, cluster_time_poi, cluster_km
 from modules3.solvers import solve_nearest_neighbor, solve_ortools
 from modules3.evaluator import evaluate_solution_routes, compute_method_metrics
 
+NO_CLUSTER_LABEL = "Không phân cụm"
 CLUSTER_METHODS = ["Gán cứng", "Theo thời gian", "K-Medoids"]
+ALL_CLUSTER_OPTIONS = [NO_CLUSTER_LABEL, *CLUSTER_METHODS]
 ROUTING_METHODS = ["Nearest Neighbor", "OR-Tools"]
-VALID_COMBO_KEYS = {f"{c} × {r}" for c in CLUSTER_METHODS for r in ROUTING_METHODS}
+VALID_COMBO_KEYS = {f"{c} × {r}" for c in ALL_CLUSTER_OPTIONS for r in ROUTING_METHODS}
 
 SLIM_ROUTE_COLS = [
     "Mã Chuyến", "Mẻ", "Cụm", "Mã Xe", "Loại Xe",
@@ -35,7 +37,7 @@ def run_single_combination(
     cfg: dict,
     total_uploaded: int,
 ) -> dict:
-    """Chạy 1 tổ hợp (Phân cụm × Phân tuyến) trên đội xe nội bộ."""
+    """Chạy 1 tổ hợp (Có/Không phân cụm × Phân tuyến) trên đội xe nội bộ."""
     t0 = time.perf_counter()
     combo_name = f"{c_method} × {r_method}"
     ord_id_to_mat_idx = {oid: idx + 1 for idx, oid in enumerate(df_ord["ORDER_ID"])}
@@ -50,7 +52,9 @@ def run_single_combination(
         df_batch = df_batch.reset_index(drop=True)
         depart_min = float(df_batch["READY_MIN"].iloc[0])
 
-        if c_method == "Gán cứng":
+        if c_method == NO_CLUSTER_LABEL:
+            c_labels = ["Toàn bộ khu vực (Không phân cụm)"] * len(df_batch)
+        elif c_method == "Gán cứng":
             c_labels = cluster_hard_admin(df_batch, cfg.get("district_map", {}))
         elif c_method == "Theo thời gian":
             c_labels = cluster_time_poi(df_batch)
@@ -114,7 +118,7 @@ def run_single_combination(
     }
 
 
-def run_6_methods_matrix(
+def run_methods_matrix(
     df_ord: pd.DataFrame,
     full_dist_mat: np.ndarray,
     wh_lat: float,
@@ -122,24 +126,22 @@ def run_6_methods_matrix(
     vehicles_base: list[dict],
     cfg: dict,
     total_uploaded: int,
-    selected_only: tuple[str, str] | None = None,
+    combos_to_run: list[tuple[str, str]],
 ) -> dict:
-    """Chạy 1 hoặc cả 6 phương án (3 Phân cụm × 2 Phân tuyến) và lưu gọn vào session_state."""
+    """Chạy danh sách tổ hợp được chọn (2 tổ hợp nếu Không phân cụm, 6 tổ hợp nếu Có phân cụm)."""
     raw_store = st.session_state.get("matrix_6_results", {})
     store = {k: v for k, v in raw_store.items() if k in VALID_COMBO_KEYS}
     st.session_state["matrix_6_results"] = store
 
-    combos = [selected_only] if selected_only else [(c, r) for c in CLUSTER_METHODS for r in ROUTING_METHODS]
-
     prog = st.progress(0.0)
     stat = st.empty()
-    for idx, (c_m, r_m) in enumerate(combos, start=1):
+    for idx, (c_m, r_m) in enumerate(combos_to_run, start=1):
         key = f"{c_m} × {r_m}"
-        stat.info(f"⚙️ [{idx}/{len(combos)}] Đang chạy phương án: **{key}**...")
+        stat.info(f"⚙️ [{idx}/{len(combos_to_run)}] Đang chạy phương án: **{key}**...")
         store[key] = run_single_combination(
             c_m, r_m, df_ord, full_dist_mat, wh_lat, wh_lng, vehicles_base, cfg, total_uploaded
         )
-        prog.progress(idx / len(combos))
+        prog.progress(idx / len(combos_to_run))
 
     stat.empty()
     prog.empty()
@@ -148,7 +150,7 @@ def run_6_methods_matrix(
 
 
 def compute_weighted_ranking(summary_df: pd.DataFrame, weights: dict) -> pd.DataFrame:
-    """Chuẩn hóa Min-Max từng chỉ số và xếp hạng 1-6 cho Bảng 4."""
+    """Chuẩn hóa Min-Max từng chỉ số và xếp hạng cho Bảng 4."""
     if summary_df.empty:
         return summary_df
     df = summary_df.copy()
